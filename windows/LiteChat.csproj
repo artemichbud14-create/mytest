@@ -41,15 +41,18 @@
   </ItemGroup>
 
   <!-- Runs after NuGet restore: embed WebView2 managed + native DLLs directly into LiteChat.exe -->
-  <Target Name="EmbedWebView2Binaries" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolvePackageAssets">
+  <Target Name="EmbedWebView2Binaries" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveReferences">
     <PropertyGroup>
       <_Wv2PkgDir Condition="'$(PkgMicrosoft_Web_WebView2)' != ''">$(PkgMicrosoft_Web_WebView2)</_Wv2PkgDir>
       <_Wv2PkgDir Condition="'$(_Wv2PkgDir)' == ''">$(NuGetPackageRoot)microsoft.web.webview2\1.0.2903.40</_Wv2PkgDir>
     </PropertyGroup>
     <ItemGroup>
-      <EmbeddedResource Include="$(_Wv2PkgDir)\lib\net45\Microsoft.Web.WebView2.Core.dll" LogicalName="LiteChat.Bin.Microsoft.Web.WebView2.Core.dll" />
-      <EmbeddedResource Include="$(_Wv2PkgDir)\lib\net45\Microsoft.Web.WebView2.WinForms.dll" LogicalName="LiteChat.Bin.Microsoft.Web.WebView2.WinForms.dll" />
-      <EmbeddedResource Include="$(_Wv2PkgDir)\runtimes\win-x64\native\WebView2Loader.dll" LogicalName="LiteChat.Bin.WebView2Loader.dll" />
+      <_Wv2Managed Include="@(ReferencePath)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Core' Or '%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
+      <EmbeddedResource Include="@(_Wv2Managed)" LogicalName="LiteChat.Bin.%(Filename)%(Extension)" />
+      <_Wv2Loader Include="$(_Wv2PkgDir)\runtimes\win-x64\native\WebView2Loader.dll" />
+      <_Wv2LoaderFallback Include="$(_Wv2PkgDir)\runtimes\win-x64\**\WebView2Loader.dll" Condition="!Exists('$(_Wv2PkgDir)\runtimes\win-x64\native\WebView2Loader.dll')" />
+      <EmbeddedResource Include="@(_Wv2Loader);@(_Wv2LoaderFallback)" LogicalName="LiteChat.Bin.WebView2Loader.dll" />
     </ItemGroup>
+    <Error Condition="'@(_Wv2Managed->Count())' != '2'" Text="Expected 2 WebView2 managed references, found: @(_Wv2Managed)" />
   </Target>
 </Project>
