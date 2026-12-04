@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: v1.0.0
+  RELEASE_TAG: v1.1.0
 
 jobs:
   verify:
@@ -35,6 +35,8 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Capture UI screenshots (desktop & mobile)
         run: npm run screenshots 2>&1 | tee shots.log || (bash scripts/ci-report.sh shots.log "UI screenshots failed" && exit 1)
+      - name: Browser media test (voice recorder, WebRTC video call, screen share)
+        run: npm run test:media 2>&1 | tee media.log || (bash scripts/ci-report.sh media.log "Browser media test failed" && exit 1)
       - name: Probe public hosted web links
         continue-on-error: true
         run: node scripts/probe-hosted-web.mjs
@@ -169,6 +171,11 @@ jobs:
           done
           AAPT=$(find "$SDK/build-tools" -name aapt -type f | sort -V | tail -n 1)
           "$AAPT" dump badging "$APK" | head -n 6
+          PERMS=$("$AAPT" dump permissions "$APK")
+          echo "$PERMS"
+          for perm in android.permission.RECORD_AUDIO android.permission.CAMERA android.permission.MODIFY_AUDIO_SETTINGS; do
+            echo "$PERMS" | grep -q "$perm" || (echo "::error::Missing permission $perm in APK manifest" && exit 1)
+          done
           mkdir -p out
           cp "$APK" out/LiteChat.apk
           ls -lh out/LiteChat.apk
@@ -203,20 +210,28 @@ jobs:
           cd release
           sha256sum LiteChat.exe LiteChat.apk LiteChat.html > SHA256SUMS.txt
           cat > NOTES.md <<'EOF'
-          ## LiteChat 1.0.0 — лёгкий мессенджер с кодами друзей
+          ## LiteChat 1.1.0 — голосовые, файлы, аудио/видеозвонки и показ экрана
 
           ### Что скачать
-          - **`LiteChat.exe`** — Windows 10/11 (x64). Установка не нужна: скачайте и запустите (~1,4 МБ).
-          - **`LiteChat.apk`** — Android 7.0+ (~340 КБ). Разрешите установку из браузера/файлового менеджера при первом открытии.
+          - **`LiteChat.exe`** — Windows 10/11 (x64). Установка не нужна: скачайте и запустите (~1,5 МБ).
+          - **`LiteChat.apk`** — Android 7.0+ (~380 КБ). Разрешите установку из браузера/файлового менеджера при первом открытии.
           - **`LiteChat.html`** — веб-версия одним файлом (открывается по HTTPS или на любом статическом хостинге).
+
+          ### Новое в 1.1.0
+          - 🎙 **Голосовые сообщения**: запись до 2 минут с таймером и индикатором громкости, прослушивание с перемоткой и скоростью **1× / 1.5× / 2×**.
+          - 📎 **Файлы до 10 МБ** (до 8 за раз): фото с миниатюрой и просмотром на весь экран, видео, музыка и любые документы. Индикатор отправки/загрузки, сохранение через системный диалог, перетаскивание файлов в окно и вставка из буфера (Ctrl+V).
+          - 📞 **Аудио- и видеозвонки P2P** (WebRTC): выключение микрофона и камеры, переключение фронтальной/основной камеры на телефоне, громкая связь, история звонков прямо в чате с повторным вызовом.
+          - 🖥 **Показ экрана во время звонка** из Windows-приложения или браузера на ПК (на телефоне можно смотреть экран собеседника).
 
           ### Как начать общаться
           1. Откройте LiteChat, введите имя и нажмите **«Создать аккаунт»**.
           2. Вы получите личный код друга вида `A3F9-K2M7`. Отправьте его другу кнопкой «Поделиться».
-          3. Введите код друга в поле **«Код друга»** — чат появится автоматически. Можно писать!
+          3. Введите код друга в поле **«Код друга»** — чат появится автоматически. При первом звонке или записи голосового разрешите доступ к микрофону (и камере для видео).
 
           ### Важно
-          - Сообщения защищены сквозным шифрованием (ECDH P-256 + AES-256-GCM) и передаются через облачные серверы — ничего запускать на ПК не нужно.
+          - Сообщения, файлы (по частям с проверкой SHA-256) и сигналинг звонков защищены сквозным шифрованием (ECDH P-256 + AES-256-GCM). Сам звонок идёт напрямую P2P (WebRTC DTLS-SRTP) — ничего запускать на ПК не нужно.
+          - Если в вашей сети строгий NAT и звонок не соединяется, можно указать свой TURN-сервер в **Настройки → Расширенные**.
+          - Файлы хранятся на публичных облачных брокерах как временный зашифрованный кэш — скачивайте важные файлы на устройство. При удалении чата его файлы стираются с брокеров.
           - Сохраните **ключ восстановления** в «Настройки», чтобы перенести аккаунт на другое устройство с тем же кодом.
           - Сборки подписаны самоподписанным сертификатом (без платного сертификата Microsoft / публикации в Google Play), поэтому Windows SmartScreen или Android могут показать стандартное предупреждение при первой установке.
           EOF
@@ -230,9 +245,9 @@ jobs:
           {
             ls -lh
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              gh release edit "$RELEASE_TAG" --title "LiteChat 1.0.0" --notes-file NOTES.md
+              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.0" --notes-file NOTES.md
             else
-              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.0.0" --notes-file NOTES.md
+              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.0" --notes-file NOTES.md
             fi
             gh release upload "$RELEASE_TAG" LiteChat.exe LiteChat.apk LiteChat.html SHA256SUMS.txt --clobber
             gh release view "$RELEASE_TAG"

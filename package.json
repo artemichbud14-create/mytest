@@ -1,13 +1,14 @@
 {
   "name": "litechat",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "LiteChat — лёгкий мессенджер с кодами друзей (Web, Windows .exe, Android .apk)",
+  "description": "LiteChat — лёгкий мессенджер с кодами друзей, голосовыми, файлами и звонками (Web, Windows .exe, Android .apk)",
   "type": "module",
   "scripts": {
     "build": "node scripts/build-web.mjs",
     "test": "node scripts/test-unit.mjs && npm run build && node scripts/test-dom.mjs",
     "test:e2e": "node scripts/test-e2e.mjs",
+    "test:media": "node scripts/test-media-browser.mjs",
     "screenshots": "node scripts/ui-screenshots.mjs"
   },
   "dependencies": {
