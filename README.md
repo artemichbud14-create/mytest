@@ -9,7 +9,7 @@
 
 | Платформа | Ссылка | Как запустить |
 |---|---|---|
-| 🪟 **Windows 10 / 11 (x64)** | [**Скачать LiteChat.exe**](https://github.com/artemichbud14-create/mytest/releases/latest/download/LiteChat.exe) | Один файл (~600 КБ), **установка не нужна** — скачайте и запустите |
+| 🪟 **Windows 10 / 11 (x64)** | [**Скачать LiteChat.exe**](https://github.com/artemichbud14-create/mytest/releases/latest/download/LiteChat.exe) | Один файл (~1,4 МБ), **установка не нужна** — скачайте и запустите |
 | 🤖 **Android 7.0+** | [**Скачать LiteChat.apk**](https://github.com/artemichbud14-create/mytest/releases/latest/download/LiteChat.apk) | Один файл (~340 КБ): откройте на телефоне и разрешите установку из источника |
 | 🌐 **Открыть прямо в браузере** | [**Запустить веб-версию LiteChat →**](https://htmlpreview.github.io/?https://github.com/artemichbud14-create/mytest/blob/main/index.html) | Уже захощено из этого репозитория — работает сразу, без установки |
 | 📄 **Веб-версия одним файлом** | [Скачать LiteChat.html](https://github.com/artemichbud14-create/mytest/releases/latest/download/LiteChat.html) | Автономный HTML для любого статического HTTPS-хостинга |
