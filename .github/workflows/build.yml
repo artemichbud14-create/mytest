@@ -79,10 +79,11 @@ jobs:
           dotnet build windows/LiteChat.csproj -c Release --no-restore > build.log 2>&1 || (bash scripts/ci-report.sh build.log "dotnet build failed" && exit 1)
           tail -n 15 build.log
       - name: Verify executable & embedded resources
-        shell: pwsh
+        shell: powershell
         run: |
+          trap { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
           $ErrorActionPreference = "Stop"
-          $exe = Resolve-Path "windows/bin/Release/net48/LiteChat.exe"
+          $exe = (Resolve-Path "windows/bin/Release/net48/LiteChat.exe").Path
           $asm = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom($exe)
           $names = $asm.GetManifestResourceNames()
           $names | Sort-Object | ForEach-Object { Write-Host "Resource: $_" }
