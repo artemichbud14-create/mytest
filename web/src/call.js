@@ -1,6 +1,7 @@
 import { bytesToHex, randomBytes } from './core.js';
 
 const RING_TIMEOUT_MS = 45_000;
+const MAX_BUFFERED_ICE = 120;
 
 function stopStream(stream) {
   if (!stream) return;
@@ -63,15 +64,37 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
   let ignoreOffer = false;
   let isSettingRemoteAnswerPending = false;
   let accepted = false;
-  let pendingCandidates = [];
+  let hasRemoteOffer = false;
+  let bufferedIce = [];
+  const seenIce = new Set();
+  const seenSdp = new Set();
+  let sdpChain = Promise.resolve();
+  let sendChain = Promise.resolve();
+  let localSeq = 0;
+  const controlSeq = new Map(); // op-group -> highest sq applied (independent per control channel)
+  let maxControlSeq = 0;
   let inviteInterval = null;
   let timeoutTimer = null;
   let durationInterval = null;
+  let mediaWatchdog = null;
+  let iceFailTimer = null;
   let iceRestarted = false;
   let cameraTrack = null;
   let audioSender = null;
   let videoSender = null;
   let facingMode = 'user';
+  let mediaRev = 0;
+  let remoteRev = 0;
+  let negotiationPending = false;
+  let pendingEarlySdp = null;
+  let debugLog = [];
+
+  function logDebug(msg, extra) {
+    const line = `${new Date().toISOString().slice(11, 23)} ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`;
+    debugLog.push(line);
+    if (debugLog.length > 80) debugLog.shift();
+    if (typeof console !== 'undefined') console.debug('[LiteChat call]', msg, extra ?? '');
+  }
 
   let s = freshState();
 
@@ -87,15 +110,20 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       camOff: false,
       sharing: false,
       remoteSharing: false,
+      remoteCamOn: null, // null = unknown (legacy peer), true/false = explicit signal
       hasRemoteVideo: false,
       speaker: true,
-      canFlip: false,
+      facingMode: 'user',
       startedAt: null,
       durationSec: 0,
       statusText: '',
       localStream: null,
       remoteStream: null,
       previewStream: null,
+      mediaRev: 0,
+      remoteRev: 0,
+      localTrackId: '',
+      remoteTrackId: '',
       notice: '',
     };
   }
@@ -105,80 +133,164 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
     onState(s);
   }
 
-  async function sendSig(op, extra = {}, urgent = true) {
-    if (!s.callId || !s.friendCode) return false;
-    return engine.sendCallSignal(s.friendCode, { id: s.callId, op, ...extra }, { urgent });
+  /** Serialize outgoing signals so SDP can never be overtaken by ICE during async encryption. */
+  function sendSig(op, extra = {}, urgent = true) {
+    const callId = s.callId;
+    const friendCode = s.friendCode;
+    if (!callId || !friendCode) return Promise.resolve(false);
+    const sq = ++localSeq;
+    const payload = { id: callId, op, sq, ...extra };
+    const run = sendChain.then(() => engine.sendCallSignal(friendCode, payload, { urgent: true }));
+    sendChain = run.catch(() => false);
+    return run;
+  }
+
+  async function gumWithRetry(constraints) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (e) {
+      // Android WebView may cancel the first request while OS permission dialogs are on screen;
+      // once the user taps Allow, an immediate retry succeeds.
+      if (['NotAllowedError', 'AbortError', 'NotReadableError', 'TrackStartError'].includes(e?.name)) {
+        await new Promise((r) => setTimeout(r, 450));
+        return navigator.mediaDevices.getUserMedia(constraints);
+      }
+      throw e;
+    }
   }
 
   async function acquireMedia(video) {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Микрофон/камера недоступны в этом окружении');
     }
+    setNativeCallMode(true);
     const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
     if (video) {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
+        const stream = await gumWithRetry({
           audio,
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode },
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: facingMode } },
         });
         return { stream, video: true, notice: '' };
       } catch (e) {
-        // Camera busy/denied: try audio-only so the call still goes through.
-        const stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
-        return { stream, video: false, notice: 'Камера недоступна — звонок продолжится только со звуком' };
+        logDebug('video getUserMedia failed, fallback to audio', { name: e.name, msg: e.message });
+        const stream = await gumWithRetry({ audio, video: false });
+        return { stream, video: false, notice: 'Камера недоступна — звонок продолжится со звуком' };
       }
     }
-    const stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
+    const stream = await gumWithRetry({ audio, video: false });
     return { stream, video: false, notice: '' };
   }
 
+  function syncLocalState(extra = {}) {
+    const next = { ...s, ...extra };
+    const liveCam = !!(cameraTrack && cameraTrack.readyState === 'live' && cameraTrack.enabled && !next.sharing);
+    mediaRev++;
+    update({
+      ...extra,
+      localTrackId: next.sharing
+        ? (next.previewStream?.getVideoTracks()[0]?.id || '')
+        : (liveCam ? cameraTrack.id : ''),
+      mediaRev,
+      facingMode,
+    });
+  }
+
+  function syncRemoteState(extra = {}) {
+    const next = { ...s, ...extra };
+    const remote = next.remoteStream;
+    const vids = remote ? remote.getVideoTracks() : [];
+    const liveVid = vids.find((t) => t.readyState === 'live');
+    const unmuted = vids.some((t) => t.readyState === 'live' && !t.muted);
+    const wantsVideo = !!(next.remoteSharing || next.remoteCamOn !== false);
+    const nextHas = !!(unmuted && wantsVideo);
+    if (
+      nextHas === s.hasRemoteVideo
+      && (liveVid?.id || '') === s.remoteTrackId
+      && Object.keys(extra).every((k) => s[k] === extra[k])
+    ) return;
+    remoteRev++;
+    update({
+      ...extra,
+      hasRemoteVideo: nextHas,
+      remoteTrackId: liveVid?.id || '',
+      remoteRev,
+    });
+  }
+
+  async function flushBufferedIce() {
+    if (!pc || !pc.remoteDescription || !pc.remoteDescription.type) return;
+    const list = bufferedIce.splice(0);
+    for (const cand of list) {
+      try { await pc.addIceCandidate(cand); }
+      catch (e) { if (!ignoreOffer) logDebug('addIceCandidate failed', { msg: e.message }); }
+    }
+  }
+
+  async function runNegotiation(conn) {
+    if (!accepted || (polite && !hasRemoteOffer)) return;
+    if (makingOffer || conn.signalingState !== 'stable') {
+      negotiationPending = true;
+      return;
+    }
+    try {
+      makingOffer = true;
+      negotiationPending = false;
+      logDebug('onnegotiationneeded -> offer', { polite });
+      await conn.setLocalDescription();
+      await sendSig('sdp', { sdp: conn.localDescription });
+    } catch (e) {
+      logDebug('negotiation offer failed', { msg: e.message });
+    } finally {
+      makingOffer = false;
+    }
+  }
+
   function createPeerConnection() {
-    const conn = new RTCPeerConnection({ iceServers: getIceServers(), iceCandidatePoolSize: 2 });
+    const iceServers = getIceServers() || [];
+    logDebug('createPeerConnection', { iceCount: iceServers.length });
+    const conn = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 2 });
     pc = conn;
-    pendingCandidates = [];
 
     conn.onicecandidate = (e) => {
       if (e.candidate) sendSig('ice', { cand: e.candidate.toJSON() }, false);
+      else sendSig('ice', { cand: null }, false); // end-of-candidates marker
     };
 
-    conn.onnegotiationneeded = async () => {
-      if (!accepted) return;
-      try {
-        makingOffer = true;
-        await conn.setLocalDescription();
-        await sendSig('sdp', { sdp: conn.localDescription });
-      } catch (e) {
-        console.warn('negotiation failed', e);
-      } finally {
-        makingOffer = false;
-      }
-    };
+    conn.onnegotiationneeded = () => { runNegotiation(conn); };
 
     conn.ontrack = (e) => {
-      const remote = s.remoteStream || new MediaStream();
-      if (e.streams && e.streams[0]) {
-        for (const track of e.streams[0].getTracks()) {
-          if (!remote.getTracks().some((t) => t.id === track.id)) remote.addTrack(track);
-        }
-      } else if (!remote.getTracks().some((t) => t.id === e.track.id)) {
-        remote.addTrack(e.track);
+      let remote = s.remoteStream;
+      if (!remote) {
+        remote = new MediaStream();
+        update({ remoteStream: remote });
       }
-      const syncVideo = () => {
-        const vids = remote.getVideoTracks();
-        update({ remoteStream: remote, hasRemoteVideo: vids.some((t) => t.readyState === 'live' && !t.muted) });
-      };
-      e.track.onunmute = syncVideo;
-      e.track.onmute = syncVideo;
-      e.track.onended = syncVideo;
-      syncVideo();
+      const incomingTracks = e.streams && e.streams[0] ? e.streams[0].getTracks() : [e.track];
+      for (const track of incomingTracks) {
+        if (!remote.getTracks().some((t) => t.id === track.id)) remote.addTrack(track);
+        const onChange = () => syncRemoteState();
+        track.addEventListener('unmute', onChange);
+        track.addEventListener('mute', onChange);
+        track.addEventListener('ended', onChange);
+      }
+      logDebug('ontrack', { kind: e.track.kind, id: e.track.id, muted: e.track.muted });
+      syncRemoteState();
       if (s.phase !== 'active') markConnected();
     };
 
     conn.oniceconnectionstatechange = () => {
       const st = conn.iceConnectionState;
+      logDebug('iceConnectionState', { st });
       if (st === 'connected' || st === 'completed') {
+        if (iceFailTimer) { clearTimeout(iceFailTimer); iceFailTimer = null; }
         markConnected();
+        if (s.statusText) update({ statusText: '' });
       } else if (st === 'failed') {
+        if (!iceFailTimer) {
+          iceFailTimer = setTimeout(() => {
+            if (pc === conn && (conn.iceConnectionState === 'failed')) endCall({ reason: 'failed' });
+          }, 12_000);
+        }
         if (!polite && !iceRestarted && accepted && conn.signalingState === 'stable') {
           iceRestarted = true;
           update({ statusText: 'Восстановление связи…' });
@@ -186,16 +298,30 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
             makingOffer = true;
             await conn.setLocalDescription({ iceRestart: true });
             await sendSig('sdp', { sdp: conn.localDescription });
-            makingOffer = false;
-          })().catch(() => endCall({ reason: 'failed' }));
-        } else {
-          endCall({ reason: 'failed', remote: true });
+          })()
+            .catch(() => endCall({ reason: 'failed' }))
+            .finally(() => { makingOffer = false; });
+        } else if (accepted) {
+          update({ statusText: 'Проблема с сетью (NAT). Попробуйте ещё раз или задайте TURN в настройках.' });
         }
       } else if (st === 'disconnected' && s.phase === 'active') {
         update({ statusText: 'Связь прервалась, переподключение…' });
       }
     };
+
     return conn;
+  }
+
+  function startWatchdog() {
+    if (mediaWatchdog) return;
+    mediaWatchdog = setInterval(() => {
+      if (s.remoteStream) syncRemoteState();
+      if (pc) {
+        for (const t of s.remoteStream?.getAudioTracks() || []) {
+          if (t.readyState === 'ended') t.stop();
+        }
+      }
+    }, 500);
   }
 
   function markConnected() {
@@ -204,8 +330,9 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
     if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
     ringer.stop();
     const startedAt = s.startedAt || Date.now();
-    update({ phase: 'active', startedAt, statusText: '', notice: s.notice });
+    update({ phase: 'active', startedAt, statusText: '' });
     setNativeCallMode(true);
+    startWatchdog();
     if (!durationInterval) {
       durationInterval = setInterval(() => {
         if (s.startedAt) update({ durationSec: Math.floor((Date.now() - s.startedAt) / 1000) });
@@ -215,6 +342,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
 
   function setNativeCallMode(on) {
     try {
+      if (window.LiteChatAndroid?.setCallActive) window.LiteChatAndroid.setCallActive(on || s.phase !== 'idle');
       if (window.LiteChatAndroid?.setKeepScreenOn) window.LiteChatAndroid.setKeepScreenOn(on);
       if (window.LiteChatAndroid?.setAudioCallMode) window.LiteChatAndroid.setAudioCallMode(on, s.speaker);
     } catch { /* browser */ }
@@ -228,28 +356,55 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       cameraTrack.contentHint = 'motion';
       videoSender = conn.addTrack(cameraTrack, stream);
     }
+    syncLocalState({ localStream: stream });
+  }
+
+  function resetCallVars() {
+    polite = false;
+    makingOffer = false;
+    ignoreOffer = false;
+    isSettingRemoteAnswerPending = false;
+    accepted = false;
+    hasRemoteOffer = false;
+    bufferedIce = [];
+    seenIce.clear();
+    seenSdp.clear();
+    sdpChain = Promise.resolve();
+    sendChain = Promise.resolve();
+    localSeq = 0;
+    controlSeq.clear();
+    maxControlSeq = 0;
+    iceRestarted = false;
+    negotiationPending = false;
+    pendingEarlySdp = null;
+    cameraTrack = null;
+    audioSender = null;
+    videoSender = null;
   }
 
   function cleanup() {
+    logDebug('cleanup');
     ringer.stop();
     if (inviteInterval) { clearInterval(inviteInterval); inviteInterval = null; }
     if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
     if (durationInterval) { clearInterval(durationInterval); durationInterval = null; }
+    if (mediaWatchdog) { clearInterval(mediaWatchdog); mediaWatchdog = null; }
+    if (iceFailTimer) { clearTimeout(iceFailTimer); iceFailTimer = null; }
     setNativeCallMode(false);
     stopStream(s.localStream);
     stopStream(s.remoteStream);
     stopStream(s.previewStream);
-    cameraTrack = null;
-    audioSender = null;
-    videoSender = null;
-    accepted = false;
-    makingOffer = false;
-    ignoreOffer = false;
-    iceRestarted = false;
     if (pc) {
-      try { pc.close(); } catch { /* noop */ }
+      try {
+        pc.onicecandidate = null;
+        pc.onnegotiationneeded = null;
+        pc.ontrack = null;
+        pc.oniceconnectionstatechange = null;
+        pc.close();
+      } catch { /* noop */ }
       pc = null;
     }
+    resetCallVars();
     s = freshState();
     onState(s);
   }
@@ -275,7 +430,6 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
     let toastText = 'Звонок завершён';
     if (wasActive) {
       if (!remote) await writeCallLog('completed', durationSec, friendCode);
-      toastText = `Звонок завершён`;
     } else if (reason === 'failed') {
       if (direction === 'out') await writeCallLog('failed', 0, friendCode);
       toastText = 'Не удалось установить P2P-соединение';
@@ -289,16 +443,79 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       if (direction === 'out') await writeCallLog('missed', 0, friendCode);
       toastText = direction === 'in' && remote ? 'Пропущенный звонок' : 'Нет ответа';
     } else if (reason === 'cancelled' || reason === 'hangup') {
-      if (direction === 'out') await writeCallLog(remote ? 'cancelled' : 'cancelled', 0, friendCode);
-      else if (remote) toastText = 'Пропущенный звонок';
+      if (direction === 'out') await writeCallLog('cancelled', 0, friendCode);
       toastText = direction === 'in' && remote ? 'Пропущенный звонок' : 'Вызов отменён';
     }
     cleanup();
     onEvent('call-ended', { friendCode, reason, durationSec, wasActive, toastText });
   }
 
+  async function handleSdp(desc) {
+    const conn = pc;
+    if (!conn || !desc || typeof desc.type !== 'string') return;
+    const sdpKey = `${desc.type}:${desc.sdp}`;
+    if (seenSdp.has(sdpKey)) return;
+    seenSdp.add(sdpKey);
+
+    try {
+      // Ignore stale answers when we already returned to stable (duplicate from 2nd/3rd broker)
+      if (desc.type === 'answer' && conn.signalingState === 'stable') return;
+      const readyForOffer = !makingOffer && (conn.signalingState === 'stable' || isSettingRemoteAnswerPending);
+      const offerCollision = desc.type === 'offer' && !readyForOffer;
+      ignoreOffer = !polite && offerCollision;
+      if (ignoreOffer) {
+        logDebug('ignoring colliding offer (impolite)');
+        return;
+      }
+      isSettingRemoteAnswerPending = desc.type === 'answer';
+      if (offerCollision && polite) {
+        logDebug('polite rollback before remote offer');
+        try { await conn.setLocalDescription({ type: 'rollback' }); }
+        catch (e) { logDebug('rollback unsupported/failed', { msg: e.message }); }
+      }
+      logDebug('setRemoteDescription', { type: desc.type, state: conn.signalingState });
+      await conn.setRemoteDescription(desc);
+      isSettingRemoteAnswerPending = false;
+      if (desc.type === 'offer') {
+        hasRemoteOffer = true;
+        await flushBufferedIce();
+        await conn.setLocalDescription();
+        await sendSig('sdp', { sdp: conn.localDescription });
+      } else {
+        await flushBufferedIce();
+      }
+      if (negotiationPending && conn.signalingState === 'stable') {
+        negotiationPending = false;
+        runNegotiation(conn);
+      }
+    } catch (e) {
+      isSettingRemoteAnswerPending = false;
+      logDebug('SDP handling error', { type: desc.type, msg: e.message });
+    }
+  }
+
   return {
     get state() { return s; },
+    getDebug() {
+      return {
+        phase: s.phase,
+        callId: s.callId,
+        polite,
+        accepted,
+        hasRemoteOffer,
+        ice: pc?.iceConnectionState || 'none',
+        conn: pc?.connectionState || 'none',
+        sig: pc?.signalingState || 'none',
+        localSeq,
+        maxControlSeq,
+        bufferedIce: bufferedIce.length,
+        localTracks: s.localStream?.getTracks().map((t) => ({ kind: t.kind, id: t.id, enabled: t.enabled, state: t.readyState })) || [],
+        previewTracks: s.previewStream?.getTracks().map((t) => ({ kind: t.kind, id: t.id, state: t.readyState })) || [],
+        remoteTracks: s.remoteStream?.getTracks().map((t) => ({ kind: t.kind, id: t.id, muted: t.muted, state: t.readyState })) || [],
+        senders: pc?.getSenders().map((x) => ({ kind: x.track?.kind || 'null', id: x.track?.id || null })) || [],
+        log: debugLog.slice(-25),
+      };
+    },
 
     async startCall(friendCode, { video = false } = {}) {
       if (s.phase !== 'idle') {
@@ -331,7 +548,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       addLocalTracks(conn, media.stream);
       ringer.start('outgoing');
 
-      const invite = () => sendSig('invite', { video: media.video, name: engine.identity?.name });
+      const invite = () => sendSig('invite', { video: media.video, cam: media.video, name: engine.identity?.name });
       await invite();
       inviteInterval = setInterval(() => {
         if (s.phase === 'outgoing') invite();
@@ -358,19 +575,24 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       }
       polite = true;
       const conn = createPeerConnection();
+      // accepted stays false until 'accept' is sent so initial addTrack never emits a competing offer.
       addLocalTracks(conn, media.stream);
-      accepted = true;
       update({
         localStream: media.stream,
         video: media.video || s.incomingVideo,
+        camOff: !media.video,
         notice: media.notice,
         statusText: 'Соединение…',
       });
       setNativeCallMode(true);
-      await sendSig('accept', { video: media.video });
-      // Flush any ICE candidates that arrived before accept
-      for (const c of pendingCandidates.splice(0)) {
-        try { await conn.addIceCandidate(c); } catch { /* ignore */ }
+      startWatchdog();
+      await sendSig('accept', { video: media.video, cam: media.video });
+      accepted = true;
+      // If caller's offer already arrived while getUserMedia ran, process it now.
+      if (pendingEarlySdp) {
+        const early = pendingEarlySdp;
+        pendingEarlySdp = null;
+        sdpChain = sdpChain.then(() => handleSdp(early));
       }
     },
 
@@ -379,6 +601,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
 
     async onSignal(friendCode, sig) {
       if (!sig || typeof sig.op !== 'string') return;
+
       if (sig.op === 'invite') {
         if (s.phase !== 'idle') {
           if (s.callId && s.callId !== sig.id) {
@@ -386,6 +609,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
           }
           return;
         }
+        resetCallVars();
         update({
           phase: 'incoming',
           callId: sig.id,
@@ -400,14 +624,23 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
         await sendSig('ringing');
         timeoutTimer = setTimeout(() => {
           if (s.phase === 'incoming') {
-            cleanup();
-            onEvent('call-ended', { friendCode, reason: 'missed', toastText: 'Пропущенный звонок' });
+            endCall({ reason: 'timeout', remote: false });
           }
         }, RING_TIMEOUT_MS + 5000);
         return;
       }
 
       if (!s.callId || sig.id !== s.callId || friendCode !== s.friendCode) return;
+      if (s.phase === 'idle' || s.phase === 'ending') return;
+
+      // Drop stale/duplicate control ops per independent channel (screen and cam must not block each other
+      // when packets from 3 brokers arrive reordered). SDP/ICE use content-based dedup below.
+      if (typeof sig.sq === 'number' && ['ringing', 'accept', 'reject', 'end', 'screen', 'cam'].includes(sig.op)) {
+        const group = sig.op === 'reject' || sig.op === 'end' ? 'term' : sig.op;
+        if (sig.sq <= (controlSeq.get(group) || 0)) return;
+        controlSeq.set(group, sig.sq);
+        if (sig.sq > maxControlSeq) maxControlSeq = sig.sq;
+      }
 
       if (sig.op === 'ringing') {
         if (s.phase === 'outgoing') update({ statusText: 'Гудки…' });
@@ -417,54 +650,44 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
         if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
         ringer.stop();
         accepted = true;
-        update({ phase: 'connecting', statusText: 'Соединение…' });
+        const camPatch = typeof sig.cam === 'boolean'
+          ? { remoteCamOn: sig.cam }
+          : (typeof sig.video === 'boolean' ? { remoteCamOn: sig.video } : {});
+        update({ phase: 'connecting', statusText: 'Соединение…', ...camPatch });
         setNativeCallMode(true);
-        try {
-          makingOffer = true;
-          await pc.setLocalDescription();
-          await sendSig('sdp', { sdp: pc.localDescription });
-        } catch (e) {
-          await endCall({ reason: 'failed' });
-        } finally {
-          makingOffer = false;
-        }
+        startWatchdog();
+        if (pc) runNegotiation(pc);
       } else if (sig.op === 'reject') {
         await endCall({ reason: sig.reason === 'busy' ? 'busy' : 'declined', remote: true });
       } else if (sig.op === 'end') {
         await endCall({ reason: sig.reason || 'hangup', remote: true });
       } else if (sig.op === 'screen') {
-        update({ remoteSharing: !!sig.on });
-      } else if (sig.op === 'sdp' && pc) {
-        try {
-          const desc = sig.sdp;
-          if (!desc) return;
-          const readyForOffer = !makingOffer && (pc.signalingState === 'stable' || isSettingRemoteAnswerPending);
-          const offerCollision = desc.type === 'offer' && !readyForOffer;
-          ignoreOffer = !polite && offerCollision;
-          if (ignoreOffer) return;
-          isSettingRemoteAnswerPending = desc.type === 'answer';
-          await pc.setRemoteDescription(desc);
-          isSettingRemoteAnswerPending = false;
-          if (desc.type === 'offer') {
-            await pc.setLocalDescription();
-            await sendSig('sdp', { sdp: pc.localDescription });
+        const patch = { remoteSharing: !!sig.on };
+        if (typeof sig.cam === 'boolean') patch.remoteCamOn = sig.cam;
+        syncRemoteState(patch);
+      } else if (sig.op === 'cam') {
+        syncRemoteState({ remoteCamOn: !!sig.on });
+      } else if (sig.op === 'ice') {
+        // Buffer ICE even before accept (pc === null) and before remoteDescription!
+        if (sig.cand) {
+          const key = `${sig.cand.sdpMid}|${sig.cand.sdpMLineIndex}|${sig.cand.candidate}`;
+          if (seenIce.has(key)) return;
+          seenIce.add(key);
+          if (seenIce.size > 600) seenIce.clear();
+          if (!pc || !pc.remoteDescription || !pc.remoteDescription.type) {
+            if (bufferedIce.length < MAX_BUFFERED_ICE) bufferedIce.push(sig.cand);
+            return;
           }
-          for (const c of pendingCandidates.splice(0)) {
-            try { await pc.addIceCandidate(c); } catch { /* ignore */ }
-          }
-        } catch (e) {
-          console.warn('SDP handling error', e);
+          try { await pc.addIceCandidate(sig.cand); }
+          catch (e) { if (!ignoreOffer) logDebug('ice add error', { msg: e.message }); }
         }
-      } else if (sig.op === 'ice' && pc && sig.cand) {
-        if (!pc.remoteDescription || !pc.remoteDescription.type) {
-          pendingCandidates.push(sig.cand);
+      } else if (sig.op === 'sdp' && sig.sdp) {
+        if (!pc) {
+          // Callee hasn't finished getUserMedia/accept yet — keep latest offer for acceptCall().
+          pendingEarlySdp = sig.sdp;
           return;
         }
-        try {
-          await pc.addIceCandidate(sig.cand);
-        } catch (e) {
-          if (!ignoreOffer) console.warn('ICE add error', e);
-        }
+        sdpChain = sdpChain.then(() => handleSdp(sig.sdp));
       }
     },
 
@@ -480,39 +703,56 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       if (cameraTrack) {
         const enable = cameraTrack.enabled === false;
         cameraTrack.enabled = enable;
-        update({ camOff: !enable, video: s.video || enable });
+        syncLocalState({ camOff: !enable, video: s.video || enable });
+        await sendSig('cam', { on: enable });
         return;
       }
       // Enable camera mid-call during an audio call.
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode },
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: facingMode } },
         });
-        cameraTrack = stream.getVideoTracks()[0];
-        cameraTrack.contentHint = 'motion';
-        s.localStream?.addTrack(cameraTrack);
-        if (videoSender) await videoSender.replaceTrack(cameraTrack);
-        else if (pc) videoSender = pc.addTrack(cameraTrack, s.localStream || stream);
-        update({ camOff: false, video: true, localStream: s.localStream });
-      } catch {
-        onEvent('call-error', { error: 'Не удалось включить камеру' });
+        const track = stream.getVideoTracks()[0];
+        if (!track) throw new Error('no video track');
+        track.contentHint = 'motion';
+        cameraTrack = track;
+        const local = s.localStream || new MediaStream();
+        if (!local.getVideoTracks().some((t) => t.id === track.id)) local.addTrack(track);
+        if (videoSender) await videoSender.replaceTrack(track);
+        else if (pc) videoSender = pc.addTrack(track, local);
+        syncLocalState({ camOff: false, video: true, localStream: local });
+        await sendSig('cam', { on: true });
+      } catch (e) {
+        logDebug('enable camera failed', { msg: e.message });
+        onEvent('call-error', { error: 'Не удалось включить камеру. Проверьте разрешение в настройках.' });
       }
     },
 
     async flipCamera() {
       if (!cameraTrack || s.sharing) return;
+      const prevFacing = facingMode;
       facingMode = facingMode === 'user' ? 'environment' : 'user';
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facingMode } } });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode } },
+        });
         const next = stream.getVideoTracks()[0];
+        if (!next) throw new Error('no track');
         next.contentHint = 'motion';
-        cameraTrack.stop();
-        s.localStream?.removeTrack(cameraTrack);
-        s.localStream?.addTrack(next);
-        cameraTrack = next;
+        next.enabled = cameraTrack.enabled;
+        const wasEnabled = next.enabled;
         if (videoSender) await videoSender.replaceTrack(next);
-        update({ localStream: s.localStream });
-      } catch {
+        const old = cameraTrack;
+        const local = new MediaStream([
+          ...(s.localStream?.getAudioTracks() || []),
+          next,
+        ]);
+        s.localStream?.removeTrack(old);
+        try { old.stop(); } catch { /* noop */ }
+        cameraTrack = next;
+        syncLocalState({ localStream: local, camOff: !wasEnabled });
+      } catch (e) {
+        facingMode = prevFacing;
         onEvent('call-error', { error: 'Вторая камера недоступна' });
       }
     },
@@ -536,33 +776,52 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
           video: { frameRate: { ideal: 15, max: 24 } },
           audio: false,
         });
-      } catch {
-        return; // user cancelled picker
+      } catch (e) {
+        if (e && e.name !== 'NotAllowedError' && e.name !== 'AbortError') {
+          onEvent('call-error', { error: `Не удалось начать показ экрана: ${e.message || e.name}` });
+        }
+        return;
+      }
+      if (!pc || (s.phase !== 'active' && s.phase !== 'connecting')) {
+        stopStream(screenStream);
+        return;
       }
       const track = screenStream.getVideoTracks()[0];
-      if (!track || !pc) return;
+      if (!track) return;
       track.contentHint = 'detail';
       if (cameraTrack) cameraTrack.enabled = false;
-      if (videoSender) await videoSender.replaceTrack(track);
-      else videoSender = pc.addTrack(track, screenStream);
+      try {
+        if (videoSender) await videoSender.replaceTrack(track);
+        else videoSender = pc.addTrack(track, screenStream);
+      } catch (e) {
+        stopStream(screenStream);
+        onEvent('call-error', { error: 'Не удалось передать видеопоток экрана' });
+        return;
+      }
       track.onended = () => { if (s.sharing) this.stopScreenShare(); };
-      update({ sharing: true, camOff: true, previewStream: screenStream });
-      await sendSig('screen', { on: true });
+        syncLocalState({ sharing: true, camOff: true, previewStream: screenStream });
+      await sendSig('screen', { on: true, cam: true });
     },
 
     async stopScreenShare() {
       if (!s.sharing) return;
       const current = videoSender?.track;
-      if (current) { current.onended = null; try { current.stop(); } catch { /* noop */ } }
-      if (cameraTrack) {
+      if (current) { current.onended = null; }
+      stopStream(s.previewStream);
+      if (cameraTrack && cameraTrack.readyState === 'live') {
         cameraTrack.enabled = true;
-        await videoSender?.replaceTrack(cameraTrack);
-        update({ sharing: false, camOff: false, previewStream: null });
-      } else if (videoSender) {
-        await videoSender.replaceTrack(null);
-        update({ sharing: false, previewStream: null });
+        if (videoSender) await videoSender.replaceTrack(cameraTrack);
+        syncLocalState({ sharing: false, camOff: false, previewStream: null });
+        await sendSig('screen', { on: false, cam: true });
+      } else {
+        // Audio-only call: remove the added video sender so remote leaves screen-share mode cleanly.
+        if (videoSender && pc) {
+          try { pc.removeTrack(videoSender); } catch { /* noop */ }
+          videoSender = null;
+        }
+        syncLocalState({ sharing: false, camOff: true, previewStream: null });
+        await sendSig('screen', { on: false, cam: false });
       }
-      await sendSig('screen', { on: false });
     },
   };
 }
