@@ -1,0 +1,17 @@
+node_modules/
+dist/
+screenshots/
+*.log
+
+# Windows build
+windows/bin/
+windows/obj/
+windows/webroot/
+
+# Android build
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/www/
+local.properties
+.idea/

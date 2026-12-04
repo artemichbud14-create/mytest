@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.litechat.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.litechat.app"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    signingConfigs {
+        release {
+            // Uses GitHub secrets if provided, otherwise the repo's self-signed community key
+            // so every CI build can be installed as an update over the previous version.
+            def ksFile = System.getenv("LITECHAT_KEYSTORE_PATH") ?: file("../litechat-release.p12")
+            storeFile ksFile instanceof File ? ksFile : file(ksFile)
+            storeType 'PKCS12'
+            storePassword System.getenv("LITECHAT_KEYSTORE_PASSWORD") ?: 'litechat123'
+            keyAlias System.getenv("LITECHAT_KEY_ALIAS") ?: 'litechat'
+            keyPassword System.getenv("LITECHAT_KEY_PASSWORD") ?: 'litechat123'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
+        }
+        debug {
+            applicationIdSuffix ".debug"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.11.0'
+}

@@ -1,0 +1,274 @@
+name: Build & Publish LiteChat
+
+on:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v1.0.0
+
+jobs:
+  verify:
+    name: Tests, live server check & UI screenshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Unit + build + DOM tests
+        run: npm test 2>&1 | tee test.log || (bash scripts/ci-report.sh test.log "Tests failed" && exit 1)
+      - name: Live cloud broker E2E test
+        run: npm run test:e2e 2>&1 | tee e2e.log || (bash scripts/ci-report.sh e2e.log "Live broker E2E failed" && exit 1)
+      - name: Install Chromium for UI verification
+        run: npx playwright install --with-deps chromium
+      - name: Capture UI screenshots (desktop & mobile)
+        run: npm run screenshots 2>&1 | tee shots.log || (bash scripts/ci-report.sh shots.log "UI screenshots failed" && exit 1)
+      - name: Probe public hosted web links
+        continue-on-error: true
+        run: node scripts/probe-hosted-web.mjs
+      - name: Stage web artifact
+        run: |
+          mkdir -p stage
+          cp -r dist/web stage/web
+          cp dist/LiteChat.html stage/LiteChat.html
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ui-screenshots
+          path: screenshots/*.png
+      - uses: actions/upload-artifact@v6
+        with:
+          name: web-dist
+          path: stage
+
+  windows:
+    name: Build Windows LiteChat.exe
+    runs-on: windows-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@v6
+        with:
+          name: web-dist
+          path: artifacts/web
+      - name: Embed web app into Windows shell
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la artifacts/web
+          mkdir -p windows/webroot
+          cp -r artifacts/web/web/. windows/webroot/
+      - name: Restore & build single-file LiteChat.exe
+        shell: bash
+        run: |
+          dotnet restore windows/LiteChat.csproj > restore.log 2>&1 || (bash scripts/ci-report.sh restore.log "dotnet restore failed" && exit 1)
+          dotnet build windows/LiteChat.csproj -c Release --no-restore > build.log 2>&1 || (bash scripts/ci-report.sh build.log "dotnet build failed" && exit 1)
+          tail -n 15 build.log
+      - name: Verify executable & embedded resources
+        shell: powershell
+        run: |
+          trap { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path "windows/bin/Release/net48/LiteChat.exe").Path
+          $asm = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom($exe)
+          $names = $asm.GetManifestResourceNames()
+          $names | Sort-Object | ForEach-Object { Write-Host "Resource: $_" }
+          $required = @(
+            "LiteChat.Web/index.html",
+            "LiteChat.Web/app.bundle.js",
+            "LiteChat.Web/styles.css",
+            "LiteChat.Web/manifest.webmanifest",
+            "LiteChat.Web/assets/icon-192.png",
+            "LiteChat.Web/assets/favicon.png",
+            "LiteChat.app.ico",
+            "LiteChat.Bin.Microsoft.Web.WebView2.Core.dll",
+            "LiteChat.Bin.Microsoft.Web.WebView2.WinForms.dll",
+            "LiteChat.Bin.WebView2Loader.dll"
+          )
+          foreach ($r in $required) {
+            if ($names -notcontains $r) { throw "Missing embedded resource in LiteChat.exe: $r" }
+          }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $exe out/LiteChat.exe
+          Get-Item out/LiteChat.exe | Select-Object Name, Length
+          (Get-FileHash out/LiteChat.exe -Algorithm SHA256).Hash
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LiteChat-Windows-exe
+          path: out/LiteChat.exe
+
+  android:
+    name: Build Android LiteChat.apk
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: wrapper
+          cache-read-only: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: web-dist
+          path: artifacts/web
+      - name: Prepare Android SDK 34
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          echo "Using Android SDK at $SDK"
+          ls -la "$SDK" || true
+          SDKMANAGER=$(find "$SDK" -maxdepth 4 -name sdkmanager -type f 2>/dev/null | sort | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not preinstalled; downloading Android cmdline-tools..."
+            mkdir -p "$SDK/cmdline-tools"
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdtools.zip
+            rm -rf "$SDK/cmdline-tools/latest"
+            unzip -q /tmp/cmdtools.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "SDKMANAGER=$SDKMANAGER"
+          export PATH="$(dirname "$SDKMANAGER"):$SDK/platform-tools:$PATH"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" "platform-tools" > sdk.log 2>&1 || (bash scripts/ci-report.sh sdk.log "sdkmanager failed" && exit 1)
+      - name: Copy web app into Android assets
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          cp -r artifacts/web/web/. android/app/src/main/assets/www/
+      - name: Build signed release APK
+        working-directory: android
+        run: ./gradlew --no-daemon assembleRelease > ../build-android.log 2>&1 || (bash ../scripts/ci-report.sh ../build-android.log "Gradle assembleRelease failed" && exit 1)
+      - name: Verify APK signature and copy artifact
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$APK"
+          for entry in assets/www/index.html assets/www/app.bundle.js assets/www/styles.css assets/www/manifest.webmanifest assets/www/assets/icon-192.png; do
+            unzip -l "$APK" "$entry" | grep -q "$entry" || (echo "::error::Missing $entry inside APK" && exit 1)
+          done
+          AAPT=$(find "$SDK/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          "$AAPT" dump badging "$APK" | head -n 6
+          mkdir -p out
+          cp "$APK" out/LiteChat.apk
+          ls -lh out/LiteChat.apk
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LiteChat-Android-apk
+          path: out/LiteChat.apk
+
+  release:
+    name: Publish GitHub Release (.exe, .apk, .html)
+    runs-on: ubuntu-latest
+    needs: [windows, android]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: LiteChat-Windows-exe
+          path: release
+      - uses: actions/download-artifact@v6
+        with:
+          name: LiteChat-Android-apk
+          path: release
+      - uses: actions/download-artifact@v6
+        with:
+          name: web-dist
+          path: artifacts/web
+      - name: Package release files & notes
+        run: |
+          set -euo pipefail
+          cp artifacts/web/LiteChat.html release/LiteChat.html
+          cd release
+          sha256sum LiteChat.exe LiteChat.apk LiteChat.html > SHA256SUMS.txt
+          cat > NOTES.md <<'EOF'
+          ## LiteChat 1.0.0 — лёгкий мессенджер с кодами друзей
+
+          ### Что скачать
+          - **`LiteChat.exe`** — Windows 10/11 (x64). Установка не нужна: скачайте и запустите (~1,4 МБ).
+          - **`LiteChat.apk`** — Android 7.0+ (~340 КБ). Разрешите установку из браузера/файлового менеджера при первом открытии.
+          - **`LiteChat.html`** — веб-версия одним файлом (открывается по HTTPS или на любом статическом хостинге).
+
+          ### Как начать общаться
+          1. Откройте LiteChat, введите имя и нажмите **«Создать аккаунт»**.
+          2. Вы получите личный код друга вида `A3F9-K2M7`. Отправьте его другу кнопкой «Поделиться».
+          3. Введите код друга в поле **«Код друга»** — чат появится автоматически. Можно писать!
+
+          ### Важно
+          - Сообщения защищены сквозным шифрованием (ECDH P-256 + AES-256-GCM) и передаются через облачные серверы — ничего запускать на ПК не нужно.
+          - Сохраните **ключ восстановления** в «Настройки», чтобы перенести аккаунт на другое устройство с тем же кодом.
+          - Сборки подписаны самоподписанным сертификатом (без платного сертификата Microsoft / публикации в Google Play), поэтому Windows SmartScreen или Android могут показать стандартное предупреждение при первой установке.
+          EOF
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release
+          {
+            ls -lh
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release edit "$RELEASE_TAG" --title "LiteChat 1.0.0" --notes-file NOTES.md
+            else
+              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.0.0" --notes-file NOTES.md
+            fi
+            gh release upload "$RELEASE_TAG" LiteChat.exe LiteChat.apk LiteChat.html SHA256SUMS.txt --clobber
+            gh release view "$RELEASE_TAG"
+          } > ../release.log 2>&1 || (bash ../scripts/ci-report.sh ../release.log "Release publish failed" && exit 1)
+
+  pages:
+    name: Deploy GitHub Pages (when enabled)
+    runs-on: ubuntu-latest
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: web-dist
+          path: artifacts/web
+      - name: Check if GitHub Pages is enabled
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/pages" >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Pages is not enabled yet. Enable it in Settings → Pages → GitHub Actions to publish the web app at github.io."
+          fi
+      - uses: actions/configure-pages@v6
+        if: steps.check.outputs.enabled == 'true'
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          path: artifacts/web/web
+      - uses: actions/deploy-pages@v5
+        if: steps.check.outputs.enabled == 'true'
