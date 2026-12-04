@@ -1,0 +1,126 @@
+import http from 'node:http';
+import { readFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { createIdentity, buildProfile, formatCode } from '../web/src/core.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const WEB_DIR = path.join(ROOT, 'dist', 'web');
+const SHOTS = path.join(ROOT, 'screenshots');
+await mkdir(SHOTS, { recursive: true });
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json',
+};
+
+const server = http.createServer(async (req, res) => {
+  try {
+    let rel = decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(/^\/+/, '');
+    if (!rel || rel.endsWith('/')) rel += 'index.html';
+    if (rel.includes('..')) { res.writeHead(403); return res.end(); }
+    const buf = await readFile(path.join(WEB_DIR, rel));
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(rel)] || 'application/octet-stream' });
+    res.end(buf);
+  } catch {
+    res.writeHead(404);
+    res.end('Not found');
+  }
+});
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const base = `http://127.0.0.1:${server.address().port}/index.html`;
+
+const browser = await chromium.launch();
+const errors = [];
+
+function watch(page) {
+  page.on('pageerror', (e) => errors.push(e));
+  // Close external broker WSS immediately so screenshots are deterministic/offline-fast.
+  page.routeWebSocket(/^wss:\/\//, (ws) => ws.close());
+}
+
+try {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  watch(page);
+  await page.goto(base);
+  await page.waitForSelector('#screen-onboarding:not(.hidden)');
+  await page.screenshot({ path: path.join(SHOTS, '01-onboarding.png') });
+
+  await page.fill('#register-name', 'Артём');
+  await page.click('#register-btn');
+  await page.waitForSelector('#screen-code-ready:not(.hidden)');
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: path.join(SHOTS, '02-code-ready.png') });
+
+  await page.click('#ready-continue');
+  await page.waitForSelector('#screen-app:not(.hidden)');
+  await page.screenshot({ path: path.join(SHOTS, '03-empty-app.png') });
+
+  // Seed realistic conversation in localStorage, then reload.
+  const me = await createIdentity('Артём');
+  const maria = await createIdentity('Мария');
+  const danya = await createIdentity('Даня');
+  const now = Date.now();
+  const seeded = {
+    account: me,
+    contacts: {
+      [maria.code]: { ...buildProfile(maria), addedAt: now - 86400000, lastSeenTs: now - 30000, unread: 0 },
+      [danya.code]: { ...buildProfile(danya), addedAt: now - 86400000, lastSeenTs: now - 3600000, unread: 2 },
+    },
+    messages: {
+      [maria.code]: [
+        { id: 'm1', from: me.code, ts: now - 3600_000, text: 'Привет, Мария! Получилось установить LiteChat?' },
+        { id: 'm2', from: maria.code, ts: now - 3500_000, text: 'Привет! Да, скачала apk, регистрация заняла пару секунд 🙌' },
+        { id: 'm3', from: me.code, ts: now - 3400_000, text: 'Супер! Кидай свой код Дане, тоже подключим его.' },
+        { id: 'm4', from: maria.code, ts: now - 120_000, text: `Уже отправила! Мой код ${formatCode(maria.code)} — очень удобно 😊` },
+      ],
+      [danya.code]: [
+        { id: 'd1', from: danya.code, ts: now - 600_000, text: 'Артём, привет! Это работает?' },
+        { id: 'd2', from: danya.code, ts: now - 590_000, text: 'Вижу тебя в списке 🎉' },
+      ],
+    },
+    readMarkers: {
+      [maria.code]: { [me.code]: now - 120_000, [maria.code]: now - 3000_000 },
+    },
+    settings: { theme: 'light', sound: true },
+  };
+  await page.evaluate((s) => localStorage.setItem('litechat.state.v1', JSON.stringify(s)), seeded);
+  await page.goto(base);
+  await page.waitForSelector('#screen-app:not(.hidden)');
+  await page.click('.chat-item[data-code="' + maria.code + '"]');
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: path.join(SHOTS, '04-chat-desktop-light.png') });
+
+  await page.click('#quick-theme');
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: path.join(SHOTS, '05-chat-desktop-dark.png') });
+
+  // Mobile
+  const mctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  });
+  const mpage = await mctx.newPage();
+  watch(mpage);
+  await mpage.addInitScript((s) => localStorage.setItem('litechat.state.v1', JSON.stringify(s)), seeded);
+  await mpage.goto(base);
+  await mpage.waitForSelector('#screen-app:not(.hidden)');
+  await mpage.waitForTimeout(150);
+  await mpage.screenshot({ path: path.join(SHOTS, '06-mobile-chats.png') });
+  await mpage.click('.chat-item[data-code="' + maria.code + '"]');
+  await mpage.waitForTimeout(200);
+  await mpage.screenshot({ path: path.join(SHOTS, '07-mobile-chat.png') });
+
+  if (errors.length) throw new Error('Page errors: ' + errors.map((e) => e.message).join('\n'));
+  console.log('✅ UI screenshots captured with zero JS page errors.');
+} finally {
+  await browser.close();
+  server.close();
+}

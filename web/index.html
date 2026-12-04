@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#6366f1" />
+  <meta name="description" content="LiteChat — лёгкий мессенджер. Общайтесь с друзьями по короткому коду без номера телефона и почты." />
+  <title>LiteChat — лёгкий мессенджер</title>
+  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <link rel="apple-touch-icon" href="assets/icon-192.png" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- SVG sprite -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.7 6.8-4.4M8.6 13.3l6.8 4.4"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+    </defs>
+  </svg>
+
+  <!-- ONBOARDING -->
+  <section id="screen-onboarding" class="onboarding hidden">
+    <div class="onboard-card">
+      <img src="assets/icon-192.png" alt="LiteChat" class="onboard-logo" width="84" height="84" />
+      <h1>LiteChat</h1>
+      <p class="onboard-sub">Лёгкий мессенджер для общения с друзьями.<br />Без номера телефона, почты и сложной регистрации.</p>
+
+      <form id="register-form" class="stack">
+        <label for="register-name">Как вас зовут?</label>
+        <input id="register-name" type="text" maxlength="32" placeholder="Например, Артём" autocomplete="nickname" required />
+        <button type="submit" class="btn btn-primary btn-lg" id="register-btn">Создать аккаунт</button>
+      </form>
+
+      <div class="onboard-features">
+        <span><svg class="ico"><use href="#i-check"/></svg> Мгновенный код друга</span>
+        <span><svg class="ico"><use href="#i-shield"/></svg> Сквозное шифрование</span>
+      </div>
+
+      <button type="button" class="link-btn" id="toggle-restore">У меня уже есть аккаунт (ключ восстановления)</button>
+      <form id="restore-form" class="stack restore-box hidden">
+        <label for="restore-key">Вставьте ключ восстановления (LC1-…)</label>
+        <textarea id="restore-key" rows="3" placeholder="LC1-..."></textarea>
+        <button type="submit" class="btn btn-secondary">Войти в аккаунт</button>
+      </form>
+      <p id="onboard-error" class="form-error hidden"></p>
+    </div>
+    <p class="onboard-foot">Работает в браузере, на Windows и Android · Сервер не требуется на ПК</p>
+  </section>
+
+  <!-- CODE READY AFTER REGISTRATION -->
+  <section id="screen-code-ready" class="onboarding hidden">
+    <div class="onboard-card center">
+      <div class="success-badge"><svg class="ico"><use href="#i-check"/></svg></div>
+      <h2 id="welcome-title">Аккаунт готов!</h2>
+      <p class="onboard-sub">Это ваш личный код друга. Отправьте его другу — по нему вас смогут найти и написать вам.</p>
+      <div class="big-code" id="ready-code">----­----</div>
+      <div class="row-buttons">
+        <button type="button" class="btn btn-secondary" id="ready-copy"><svg class="ico"><use href="#i-copy"/></svg> Скопировать</button>
+        <button type="button" class="btn btn-secondary" id="ready-share"><svg class="ico"><use href="#i-share"/></svg> Поделиться</button>
+      </div>
+      <button type="button" class="btn btn-primary btn-lg" id="ready-continue">Перейти к чатам →</button>
+      <p class="hint">Код не меняется и всегда доступен в меню слева.</p>
+    </div>
+  </section>
+
+  <!-- MAIN APP -->
+  <div id="screen-app" class="app-shell hidden">
+    <aside id="sidebar" class="sidebar">
+      <header class="me-bar">
+        <button type="button" class="me-info" id="open-settings-btn" title="Настройки профиля">
+          <span class="avatar" id="me-avatar">Я</span>
+          <span class="me-text">
+            <strong id="me-name">Профиль</strong>
+            <span class="conn-line"><i id="conn-dot" class="dot dot-warn"></i><span id="conn-label">Подключение…</span></span>
+          </span>
+        </button>
+        <button type="button" class="icon-btn" id="settings-btn" title="Настройки" aria-label="Настройки">
+          <svg class="ico"><use href="#i-settings"/></svg>
+        </button>
+      </header>
+
+      <div class="my-code-card">
+        <div class="my-code-top">
+          <span>Ваш код друга</span>
+          <div class="mini-actions">
+            <button type="button" class="icon-btn sm" id="copy-my-code" title="Скопировать код" aria-label="Скопировать код"><svg class="ico"><use href="#i-copy"/></svg></button>
+            <button type="button" class="icon-btn sm" id="share-my-code" title="Поделиться кодом" aria-label="Поделиться кодом"><svg class="ico"><use href="#i-share"/></svg></button>
+          </div>
+        </div>
+        <button type="button" class="my-code-value" id="my-code-value" title="Нажмите, чтобы скопировать">----­----</button>
+      </div>
+
+      <form id="add-friend-form" class="add-friend">
+        <div class="input-with-icon">
+          <svg class="ico"><use href="#i-search"/></svg>
+          <input id="friend-code-input" type="text" placeholder="Код друга: A3F9-K2M7" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+          <button type="submit" class="add-btn" id="add-friend-btn" title="Найти друга" aria-label="Найти друга">
+            <svg class="ico"><use href="#i-plus"/></svg>
+          </button>
+        </div>
+      </form>
+      <div id="lookup-result" class="lookup-result hidden"></div>
+
+      <div class="chats-heading">
+        <span>Чаты</span>
+        <span id="chat-count" class="muted-badge">0</span>
+      </div>
+      <nav id="chat-list" class="chat-list" aria-label="Список чатов"></nav>
+
+      <footer class="sidebar-foot">
+        <button type="button" class="icon-btn sm" id="quick-theme" title="Сменить тему" aria-label="Сменить тему"><svg class="ico"><use href="#i-moon"/></svg></button>
+        <span>LiteChat 1.0</span>
+      </footer>
+    </aside>
+
+    <main id="chat-pane" class="chat-pane">
+      <div id="empty-chat" class="empty-chat">
+        <img src="assets/icon-192.png" alt="" width="76" height="76" />
+        <h2>Добро пожаловать в LiteChat</h2>
+        <p>Введите код друга в поле слева,<br />или отправьте свой код, чтобы вам написали.</p>
+        <button type="button" class="btn btn-secondary" id="empty-copy-code"><svg class="ico"><use href="#i-copy"/></svg> Скопировать мой код</button>
+      </div>
+
+      <section id="active-chat" class="active-chat hidden">
+        <header class="chat-header">
+          <button type="button" class="icon-btn mobile-only" id="back-btn" aria-label="Назад к чатам"><svg class="ico"><use href="#i-back"/></svg></button>
+          <div class="peer-wrap">
+            <span class="avatar" id="peer-avatar">ДР<i class="presence-ring hidden" id="peer-online-ring"></i></span>
+          </div>
+          <div class="peer-info" id="peer-info" title="Нажмите, чтобы скопировать код друга">
+            <strong id="peer-name">Друг</strong>
+            <span id="peer-status" class="peer-status">не в сети</span>
+          </div>
+          <div class="chat-actions">
+            <button type="button" class="icon-btn" id="copy-peer-code" title="Скопировать код друга" aria-label="Скопировать код друга"><svg class="ico"><use href="#i-copy"/></svg></button>
+            <button type="button" class="icon-btn danger-hover" id="delete-chat-btn" title="Удалить чат" aria-label="Удалить чат"><svg class="ico"><use href="#i-trash"/></svg></button>
+          </div>
+        </header>
+
+        <div id="messages" class="messages" aria-live="polite"></div>
+
+        <form id="composer" class="composer">
+          <textarea id="message-input" rows="1" placeholder="Сообщение…" maxlength="4000"></textarea>
+          <button type="submit" class="send-btn" id="send-btn" aria-label="Отправить сообщение">
+            <svg class="ico"><use href="#i-send"/></svg>
+          </button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- SETTINGS MODAL -->
+  <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal">
+      <header class="modal-head">
+        <h3 id="settings-title">Настройки</h3>
+        <button type="button" class="icon-btn" data-close-modal="modal-settings" aria-label="Закрыть"><svg class="ico"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="modal-body stack-lg">
+        <form id="rename-form" class="stack">
+          <label for="settings-name">Ваше имя</label>
+          <div class="inline-row">
+            <input id="settings-name" type="text" maxlength="32" required />
+            <button type="submit" class="btn btn-primary">Сохранить</button>
+          </div>
+        </form>
+
+        <div class="divider"></div>
+
+        <div class="stack">
+          <label>Внешний вид</label>
+          <div class="seg-control" id="theme-seg">
+            <button type="button" data-theme="light">Светлая</button>
+            <button type="button" data-theme="dark">Тёмная</button>
+            <button type="button" data-theme="system">Авто</button>
+          </div>
+          <label class="switch-row">
+            <span>Звук входящих сообщений</span>
+            <input type="checkbox" id="sound-toggle" />
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="stack">
+          <label>Резервная копия аккаунта</label>
+          <p class="hint">Сохраните ключ, чтобы перенести аккаунт на другое устройство с тем же кодом друга. Никому его не показывайте.</p>
+          <div class="row-buttons wrap">
+            <button type="button" class="btn btn-secondary" id="reveal-backup-btn">Показать ключ</button>
+            <button type="button" class="btn btn-secondary" id="copy-backup-btn"><svg class="ico"><use href="#i-copy"/></svg> Копировать</button>
+            <button type="button" class="btn btn-secondary" id="download-backup-btn">Скачать .txt</button>
+          </div>
+          <textarea id="backup-output" class="mono-area hidden" rows="3" readonly></textarea>
+        </div>
+
+        <div class="divider"></div>
+
+        <details class="server-details">
+          <summary>Подключение к серверам</summary>
+          <ul id="broker-list" class="broker-list"></ul>
+        </details>
+
+        <button type="button" class="btn btn-danger" id="logout-btn">Выйти и удалить аккаунт с устройства</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CONFIRM MODAL -->
+  <div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-sm">
+      <div class="modal-body stack">
+        <h3 id="confirm-title">Подтверждение</h3>
+        <p id="confirm-text" class="confirm-text"></p>
+        <div class="row-buttons end">
+          <button type="button" class="btn btn-secondary" id="confirm-cancel">Отмена</button>
+          <button type="button" class="btn btn-danger" id="confirm-ok">Подтвердить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script type="module" src="app.bundle.js"></script>
+</body>
+</html>
