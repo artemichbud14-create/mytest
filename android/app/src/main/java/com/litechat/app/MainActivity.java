@@ -60,6 +60,7 @@ public class MainActivity extends Activity {
     private String pendingBackupContent;
     private String pendingBinaryReqId;
     private PermissionRequest pendingWebRtcRequest;
+    private volatile boolean callActive = false;
     private AudioManager audioManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -177,20 +178,14 @@ public class MainActivity extends Activity {
         }
         List<String> missing = new ArrayList<>();
         List<String> grantedResources = new ArrayList<>();
-        boolean wantsAudio = false;
         for (String res : request.getResources()) {
             if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
-                wantsAudio = true;
                 if (checkSelfPermissionCompat(Manifest.permission.RECORD_AUDIO)) grantedResources.add(res);
                 else missing.add(Manifest.permission.RECORD_AUDIO);
             } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
                 if (checkSelfPermissionCompat(Manifest.permission.CAMERA)) grantedResources.add(res);
                 else missing.add(Manifest.permission.CAMERA);
             }
-        }
-        if (wantsAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                && !checkSelfPermissionCompat(Manifest.permission.BLUETOOTH_CONNECT)) {
-            missing.add(Manifest.permission.BLUETOOTH_CONNECT);
         }
         if (missing.isEmpty()) {
             if (!grantedResources.isEmpty()) request.grant(grantedResources.toArray(new String[0]));
@@ -214,7 +209,15 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != REQ_WEBRTC_PERMISSIONS || pendingWebRtcRequest == null) return;
+        if (webView != null) webView.onResume();
+        if (requestCode != REQ_WEBRTC_PERMISSIONS) return;
+        if (pendingWebRtcRequest == null) {
+            // WebView canceled the request while system dialogs were showing; OS permission may now be granted.
+            if (webView != null) {
+                webView.evaluateJavascript("window.dispatchEvent(new Event('litechat-permissions-granted'));", null);
+            }
+            return;
+        }
         PermissionRequest req = pendingWebRtcRequest;
         pendingWebRtcRequest = null;
         List<String> allowed = new ArrayList<>();
@@ -314,7 +317,11 @@ public class MainActivity extends Activity {
     protected void onPause() {
         if (webView != null) {
             webView.evaluateJavascript("window.__litechatFlush && window.__litechatFlush();", null);
-            webView.onPause();
+            // Never pause WebView media during a call or while a permission/SAF dialog is open:
+            // pausing WebView freezes camera capture and video decoding on Android.
+            if (!callActive && pendingWebRtcRequest == null) {
+                webView.onPause();
+            }
         }
         super.onPause();
     }
@@ -501,7 +508,13 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void setAudioCallMode(boolean inCall, boolean speaker) {
+            callActive = inCall;
             runOnUiThread(() -> routeCallAudio(inCall, speaker));
+        }
+
+        @JavascriptInterface
+        public void setCallActive(boolean active) {
+            callActive = active;
         }
 
         @JavascriptInterface

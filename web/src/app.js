@@ -741,16 +741,153 @@ async function cancelVoiceRecording() {
 }
 
 /* ---------------- Call overlay UI ---------------- */
-let lastLocalStream = null;
-let lastRemoteStream = null;
+let lastLocalKey = '';
+let lastRemoteKey = '';
+let lastAudioStream = null;
+let pipSwapped = false; // user tapped PiP to make own video main
+let callMediaWired = false;
+let callUiTimer = null;
+
+function safePlay(el) {
+  if (!el || !el.srcObject) return;
+  try {
+    const p = el.play?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* ignore */ }
+}
+
+function videoDiag(el) {
+  if (!el) return null;
+  return {
+    w: el.videoWidth || 0,
+    h: el.videoHeight || 0,
+    readyState: el.readyState,
+    paused: el.paused,
+    hidden: el.classList.contains('hidden'),
+    hasSrc: !!el.srcObject,
+    cls: el.className,
+  };
+}
+
+function wireCallMedia() {
+  if (callMediaWired) return;
+  callMediaWired = true;
+  const lv = $('call-local-video');
+  const rv = $('call-remote-video');
+  const ra = $('call-remote-audio');
+  lv.muted = true;
+  lv.defaultMuted = true;
+  lv.playsInline = true;
+  rv.muted = true; // remote audio goes through #call-remote-audio only
+  rv.playsInline = true;
+  ra.playsInline = true;
+
+  const onVideoEvent = () => {
+    if (calls && calls.state.phase !== 'idle') syncCallVideos(calls.state);
+  };
+  for (const ev of ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'resize', 'timeupdate']) {
+    rv.addEventListener(ev, onVideoEvent);
+    lv.addEventListener(ev, onVideoEvent);
+  }
+  const toggleSwap = () => {
+    if (!calls || calls.state.phase === 'idle') return;
+    pipSwapped = !pipSwapped;
+    syncCallVideos(calls.state);
+  };
+  lv.addEventListener('click', () => { if (!lv.classList.contains('as-main')) toggleSwap(); });
+  rv.addEventListener('click', () => { if (rv.classList.contains('as-pip')) toggleSwap(); });
+  // Unlock remote audio on any tap inside call overlay (mobile autoplay policies)
+  $('call-overlay').addEventListener('pointerdown', () => safePlay(ra));
+  callUiTimer = setInterval(() => {
+    if (calls && calls.state.phase !== 'idle') syncCallVideos(calls.state);
+  }, 700);
+}
+
+function syncCallVideos(s) {
+  wireCallMedia();
+  const overlay = $('call-overlay');
+  const rv = $('call-remote-video');
+  const ra = $('call-remote-audio');
+  const lv = $('call-local-video');
+
+  // --- Remote stream binding (re-bind when track inside same MediaStream changes) ---
+  const rTrack = s.remoteStream?.getVideoTracks().find((t) => t.readyState === 'live')
+    || s.remoteStream?.getVideoTracks()[0]
+    || null;
+  const remoteKey = s.remoteStream ? `${s.remoteStream.id}:${rTrack?.id || ''}:${s.remoteRev || 0}` : '';
+  if (remoteKey !== lastRemoteKey) {
+    const sameStream = !!(s.remoteStream && rv.srcObject === s.remoteStream);
+    if (sameStream) rv.srcObject = null; // force WebView to re-read swapped tracks
+    lastRemoteKey = remoteKey;
+    rv.srcObject = s.remoteStream || null;
+    if (s.remoteStream) safePlay(rv);
+  }
+  if (s.remoteStream !== lastAudioStream) {
+    lastAudioStream = s.remoteStream;
+    ra.srcObject = s.remoteStream || null;
+    if (s.remoteStream) safePlay(ra);
+  }
+
+  // --- Local stream binding (screen preview takes priority while sharing) ---
+  const localCamLive = !!(s.localStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled) && !s.camOff);
+  const pipStream = (s.sharing && s.previewStream) || s.localStream || null;
+  const localAvailable = !!(s.sharing || localCamLive);
+  const lTrack = s.sharing
+    ? s.previewStream?.getVideoTracks()[0]
+    : s.localStream?.getVideoTracks().find((t) => t.readyState === 'live');
+  const localKey = pipStream && localAvailable
+    ? `${pipStream.id}:${lTrack?.id || s.localTrackId || ''}:${s.mediaRev || 0}`
+    : '';
+  if (localKey !== lastLocalKey) {
+    const sameStream = !!(pipStream && lv.srcObject === pipStream);
+    if (sameStream) lv.srcObject = null;
+    lastLocalKey = localKey;
+    lv.muted = true;
+    lv.srcObject = localAvailable ? pipStream : null;
+    if (localAvailable) safePlay(lv);
+  }
+
+  // --- Visibility: trust actual decoded frames as well as track mute state ---
+  const wantsRemote = !!(s.remoteSharing || s.remoteCamOn !== false);
+  const remoteFrames = rv.readyState >= 2 && rv.videoWidth > 0 && rv.videoHeight > 0;
+  const remoteLive = !!s.remoteStream?.getVideoTracks().some((t) => t.readyState === 'live' && !t.muted);
+  const remoteAvailable = wantsRemote && (s.hasRemoteVideo || (remoteLive && remoteFrames));
+  const localFrames = lv.readyState >= 2 && lv.videoWidth > 0;
+  const showLocal = localAvailable;
+
+  // Decide which feed is main (fullscreen) and which is PiP
+  const swap = pipSwapped && remoteAvailable && showLocal;
+  const remoteMain = swap ? false : remoteAvailable;
+  const localMain = swap ? true : (!remoteAvailable && showLocal && s.phase !== 'incoming');
+
+  rv.classList.toggle('hidden', !(remoteMain || (swap && remoteAvailable)));
+  rv.classList.toggle('as-pip', !!swap);
+  rv.classList.toggle('contain', !!s.remoteSharing && !swap);
+  lv.classList.toggle('hidden', !showLocal);
+  lv.classList.toggle('as-main', !!localMain);
+  lv.classList.toggle('as-pip', !localMain && showLocal);
+  lv.classList.toggle('contain', !!s.sharing && localMain);
+  lv.classList.toggle('no-mirror', !!s.sharing || s.facingMode === 'environment');
+
+  const anyMain = remoteMain || localMain;
+  overlay.classList.toggle('has-video', anyMain);
+  overlay.classList.toggle('local-main', !!localMain && !remoteMain);
+  if (remoteAvailable) safePlay(rv);
+  if (showLocal) safePlay(lv);
+  if (s.remoteStream) safePlay(ra);
+}
 
 function onCallState(s) {
+  wireCallMedia();
   const overlay = $('call-overlay');
   if (s.phase === 'idle') {
     overlay.classList.add('hidden');
+    overlay.classList.remove('has-video', 'local-main');
     for (const id of ['call-remote-video', 'call-local-video', 'call-remote-audio']) $(id).srcObject = null;
-    lastLocalStream = null;
-    lastRemoteStream = null;
+    lastLocalKey = '';
+    lastRemoteKey = '';
+    lastAudioStream = null;
+    pipSwapped = false;
     if (activeCode) renderChatHeader();
     return;
   }
@@ -780,46 +917,23 @@ function onCallState(s) {
 
   const showBadge = s.sharing || s.remoteSharing;
   $('call-sharing-badge').classList.toggle('hidden', !showBadge);
-  $('call-sharing-badge').textContent = s.sharing ? '🖥 Вы показываете экран' : `🖥 ${name} показывает экран`;
+  $('call-sharing-badge').textContent = s.sharing
+    ? '🖥 Вы показываете экран'
+    : `🖥 ${name} показывает экран`;
   $('call-notice').classList.toggle('hidden', !s.notice);
   $('call-notice').textContent = s.notice || '';
 
-  // Remote media
-  const rv = $('call-remote-video');
-  const ra = $('call-remote-audio');
-  if (s.remoteStream !== lastRemoteStream) {
-    lastRemoteStream = s.remoteStream;
-    rv.srcObject = s.remoteStream;
-    ra.srcObject = s.remoteStream;
-    ra.play?.().catch(() => {});
-  }
-  const hasVideo = !!s.hasRemoteVideo;
-  rv.classList.toggle('hidden', !hasVideo);
-  rv.muted = true; // audio plays through #call-remote-audio only (no double audio)
-  rv.classList.toggle('contain', s.remoteSharing);
-  overlay.classList.toggle('has-video', hasVideo);
-  if (hasVideo) rv.play?.().catch(() => {});
-
-  // Local PiP (camera or screen preview)
-  const lv = $('call-local-video');
-  const localLive = !!s.localStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
-  const pipStream = (s.sharing && s.previewStream) || s.localStream || null;
-  if (pipStream !== lastLocalStream) {
-    lastLocalStream = pipStream;
-    lv.srcObject = pipStream;
-  }
-  lv.classList.toggle('hidden', !(localLive || s.sharing));
-  lv.classList.toggle('no-mirror', !!s.sharing);
-  if (localLive || s.sharing) lv.play?.().catch(() => {});
+  syncCallVideos(s);
 
   // Buttons
+  const localCamLive = !!(s.localStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled) && !s.camOff);
   $('call-mute-btn').classList.toggle('off', s.muted);
   $('call-mute-btn').querySelector('use').setAttribute('href', s.muted ? '#i-mic-off' : '#i-mic');
   $('call-cam-btn').classList.toggle('off', s.camOff && !s.sharing);
   $('call-cam-btn').querySelector('use').setAttribute('href', s.camOff && !s.sharing ? '#i-video-off' : '#i-video');
   $('call-screen-btn').classList.toggle('active', s.sharing);
   $('call-speaker-btn').classList.toggle('active', s.speaker);
-  $('call-flip-col').classList.toggle('hidden', !(localLive && !s.sharing));
+  $('call-flip-col').classList.toggle('hidden', !(localCamLive && !s.sharing));
 
   if (activeCode === s.friendCode) renderChatHeader();
 }
@@ -954,6 +1068,13 @@ async function startEngine(registerMode = false) {
   window.__litechatStore = store;
   window.__litechatFiles = files;
   window.__litechatCalls = calls;
+  window.__litechatCallDebug = () => ({
+    ...(calls?.getDebug?.() || {}),
+    dom: {
+      remote: videoDiag($('call-remote-video')),
+      local: videoDiag($('call-local-video')),
+    },
+  });
   window.__litechatFlush = () => engine?.flushAll();
   if (registerMode) engine.register(store.account);
   else engine.start(store.account);

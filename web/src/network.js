@@ -47,6 +47,7 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
   const lastLogSig = new Map(); // friendCode -> signature
   const typingSentAt = new Map();
   const fileWatchers = new Map(); // `${friendCode}:${fileId}` -> { prefix, chunks, onChunk, count, total }
+  const callSignalChains = new Map(); // friendCode -> Promise (strict signaling order)
   let heartbeatTimer = null;
 
   const emit = (type, data) => {
@@ -692,14 +693,28 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
       }
     },
 
-    /** Send a WebRTC call signaling message over the encrypted pair channel. */
-    async sendCallSignal(friendCode, signal, { urgent = true } = {}) {
-      if (!identity) return false;
-      const pair = await getPair(friendCode);
-      if (!pair) return false;
-      const payload = { k: 'call', from: identity.code, ts: Date.now(), ...signal };
-      const wire = await encryptWithKey(pair.aesKey, payload);
-      return publish(pair.topics.dm, wire, { qos: urgent ? 1 : 0 });
+    /**
+     * Send a WebRTC call signaling message over the encrypted pair channel.
+     * Strictly serialized per friend so async WebCrypto encryption can never let a
+     * short ICE packet overtake a large SDP packet. Always QoS 1 so ICE isn't lost.
+     */
+    sendCallSignal(friendCode, signal) {
+      const code = normalizeCode(friendCode);
+      if (!identity || !code) return Promise.resolve(false);
+      const prev = callSignalChains.get(code) || Promise.resolve();
+      const run = prev.then(async () => {
+        const pair = await getPair(code);
+        if (!pair) return false;
+        const payload = { k: 'call', from: identity.code, ts: Date.now(), ...signal };
+        const wire = await encryptWithKey(pair.aesKey, payload);
+        return publish(pair.topics.dm, wire, { qos: 1 });
+      }).catch((e) => {
+        console.warn('call signal send failed', e);
+        return false;
+      });
+      callSignalChains.set(code, run);
+      run.finally(() => { if (callSignalChains.get(code) === run) callSignalChains.delete(code); });
+      return run;
     },
 
     /** Clear retained file chunks of a chat from brokers (called when deleting chat). */

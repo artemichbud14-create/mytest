@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: v1.1.0
+  RELEASE_TAG: v1.1.1
 
 jobs:
   verify:
@@ -35,8 +35,9 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Capture UI screenshots (desktop & mobile)
         run: npm run screenshots 2>&1 | tee shots.log || (bash scripts/ci-report.sh shots.log "UI screenshots failed" && exit 1)
-      - name: Browser media test (voice recorder, WebRTC video call, screen share)
-        run: npm run test:media 2>&1 | tee media.log || (bash scripts/ci-report.sh media.log "Browser media test failed" && exit 1)
+      - name: Browser media test (voice recorder, 2-app WebRTC video call, live pixels, screen share)
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" env HEADED=1 npm run test:media 2>&1 | tee media.log || (bash scripts/ci-report.sh media.log "Browser media test failed" && exit 1)
       - name: Probe public hosted web links
         continue-on-error: true
         run: node scripts/probe-hosted-web.mjs
@@ -210,7 +211,14 @@ jobs:
           cd release
           sha256sum LiteChat.exe LiteChat.apk LiteChat.html > SHA256SUMS.txt
           cat > NOTES.md <<'EOF'
-          ## LiteChat 1.1.0 — голосовые, файлы, аудио/видеозвонки и показ экрана
+          ## LiteChat 1.1.1 — исправление видео в звонках и показа экрана
+
+          ### 🔥 Исправлено в 1.1.1 (важное обновление)
+          - **Видео и показ экрана теперь видны на обоих устройствах (ПК ↔ телефон):** устранена взаимная блокировка SDP-предложений (glare) при принятии звонка — добавлен корректный `rollback` и строгая очерёдность сигналов.
+          - **ICE-кандидаты больше не теряются и не обгоняют SDP:** все сигналы отправляются по очереди с QoS 1, ранние ICE буферизуются до принятия вызова, дубли от нескольких брокеров и переупорядоченные пакеты отбрасываются.
+          - **Собственная камера/экран видны сразу:** пока собеседник без видео — ваша камера или показываемый экран выводятся на весь экран; при появлении видео собеседника — в плавающем окошке. **Нажатие на окошко меняет видео местами.** Исправлено обновление `<video>` при смене камеры и включении камеры в аудиозвонке на Android.
+          - **Android:** WebView больше не ставится на паузу во время звонка и системных диалогов разрешений (это замораживало камеру/видео), убран лишний запрос Bluetooth при входе в звонок, добавлен автоповтор захвата после выдачи разрешений.
+          - Вся цепочка проверена в CI на двух полных окнах приложения (ПК + телефон) в Chromium при тройном дублировании и перемешивании пакетов сигналинга — с проверкой реальных меняющихся видеокадров в обе стороны.
 
           ### Что скачать
           - **`LiteChat.exe`** — Windows 10/11 (x64). Установка не нужна: скачайте и запустите (~1,5 МБ).
@@ -245,9 +253,9 @@ jobs:
           {
             ls -lh
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.0" --notes-file NOTES.md
+              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.1" --notes-file NOTES.md
             else
-              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.0" --notes-file NOTES.md
+              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.1" --notes-file NOTES.md
             fi
             gh release upload "$RELEASE_TAG" LiteChat.exe LiteChat.apk LiteChat.html SHA256SUMS.txt --clobber
             gh release view "$RELEASE_TAG"
