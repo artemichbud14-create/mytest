@@ -41,7 +41,7 @@
   </ItemGroup>
 
   <!-- Runs after NuGet restore: embed WebView2 managed + native DLLs directly into LiteChat.exe -->
-  <Target Name="EmbedWebView2Binaries" BeforeTargets="PrepareResources" DependsOnTargets="ResolvePackageAssets">
+  <Target Name="EmbedWebView2Binaries" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolvePackageAssets">
     <PropertyGroup>
       <_Wv2PkgDir Condition="'$(PkgMicrosoft_Web_WebView2)' != ''">$(PkgMicrosoft_Web_WebView2)</_Wv2PkgDir>
       <_Wv2PkgDir Condition="'$(_Wv2PkgDir)' == ''">$(NuGetPackageRoot)microsoft.web.webview2\1.0.2903.40</_Wv2PkgDir>
