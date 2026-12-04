@@ -78,16 +78,33 @@ jobs:
           dotnet restore windows/LiteChat.csproj > restore.log 2>&1 || (bash scripts/ci-report.sh restore.log "dotnet restore failed" && exit 1)
           dotnet build windows/LiteChat.csproj -c Release --no-restore > build.log 2>&1 || (bash scripts/ci-report.sh build.log "dotnet build failed" && exit 1)
           tail -n 15 build.log
-      - name: Verify executable
-        shell: bash
+      - name: Verify executable & embedded resources
+        shell: pwsh
         run: |
-          set -euo pipefail
-          EXE="windows/bin/Release/net48/LiteChat.exe"
-          test -f "$EXE"
-          ls -lh "$EXE"
-          mkdir -p out
-          cp "$EXE" out/LiteChat.exe
-          sha256sum out/LiteChat.exe
+          $ErrorActionPreference = "Stop"
+          $exe = Resolve-Path "windows/bin/Release/net48/LiteChat.exe"
+          $asm = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom($exe)
+          $names = $asm.GetManifestResourceNames()
+          $names | Sort-Object | ForEach-Object { Write-Host "Resource: $_" }
+          $required = @(
+            "LiteChat.Web/index.html",
+            "LiteChat.Web/app.bundle.js",
+            "LiteChat.Web/styles.css",
+            "LiteChat.Web/manifest.webmanifest",
+            "LiteChat.Web/assets/icon-192.png",
+            "LiteChat.Web/assets/favicon.png",
+            "LiteChat.app.ico",
+            "LiteChat.Bin.Microsoft.Web.WebView2.Core.dll",
+            "LiteChat.Bin.Microsoft.Web.WebView2.WinForms.dll",
+            "LiteChat.Bin.WebView2Loader.dll"
+          )
+          foreach ($r in $required) {
+            if ($names -notcontains $r) { throw "Missing embedded resource in LiteChat.exe: $r" }
+          }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $exe out/LiteChat.exe
+          Get-Item out/LiteChat.exe | Select-Object Name, Length
+          (Get-FileHash out/LiteChat.exe -Algorithm SHA256).Hash
       - uses: actions/upload-artifact@v6
         with:
           name: LiteChat-Windows-exe
@@ -146,6 +163,11 @@ jobs:
           test -f "$APK"
           APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           "$APKSIGNER" verify --print-certs "$APK"
+          for entry in assets/www/index.html assets/www/app.bundle.js assets/www/styles.css assets/www/manifest.webmanifest assets/www/assets/icon-192.png; do
+            unzip -l "$APK" "$entry" | grep -q "$entry" || (echo "::error::Missing $entry inside APK" && exit 1)
+          done
+          AAPT=$(find "$SDK/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          "$AAPT" dump badging "$APK" | head -n 6
           mkdir -p out
           cp "$APK" out/LiteChat.apk
           ls -lh out/LiteChat.apk
