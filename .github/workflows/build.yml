@@ -110,10 +110,24 @@ jobs:
           path: artifacts/web
       - name: Prepare Android SDK 34
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME/build-tools" || true
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools" > sdk.log 2>&1 || (bash scripts/ci-report.sh sdk.log "sdkmanager failed" && exit 1)
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          echo "Using Android SDK at $SDK"
+          ls -la "$SDK" || true
+          SDKMANAGER=$(find "$SDK" -maxdepth 4 -name sdkmanager -type f 2>/dev/null | sort | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not preinstalled; downloading Android cmdline-tools..."
+            mkdir -p "$SDK/cmdline-tools"
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdtools.zip
+            rm -rf "$SDK/cmdline-tools/latest"
+            unzip -q /tmp/cmdtools.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "SDKMANAGER=$SDKMANAGER"
+          export PATH="$(dirname "$SDKMANAGER"):$SDK/platform-tools:$PATH"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" "platform-tools" > sdk.log 2>&1 || (bash scripts/ci-report.sh sdk.log "sdkmanager failed" && exit 1)
       - name: Copy web app into Android assets
         run: |
           mkdir -p android/app/src/main/assets/www
@@ -124,9 +138,11 @@ jobs:
       - name: Verify APK signature and copy artifact
         run: |
           set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
           APK="android/app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK"
+          APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$APK"
           mkdir -p out
           cp "$APK" out/LiteChat.apk
           ls -lh out/LiteChat.apk

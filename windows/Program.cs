@@ -123,9 +123,9 @@ namespace LiteChat
                 DefaultBackgroundColor = Color.FromArgb(23, 26, 36),
             };
             Controls.Add(webView);
-            RestoreBounds();
+            LoadWindowBounds();
             Shown += async (s, e) => await InitializeAsync();
-            FormClosing += (s, e) => SaveBounds();
+            FormClosing += (s, e) => SaveWindowBounds();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -286,7 +286,7 @@ namespace LiteChat
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { /* ignore */ }
         }
 
-        private void RestoreBounds()
+        private void LoadWindowBounds()
         {
             try
             {
@@ -310,12 +310,12 @@ namespace LiteChat
             catch { /* ignore corrupt settings */ }
         }
 
-        private void SaveBounds()
+        private void SaveWindowBounds()
         {
             try
             {
                 Directory.CreateDirectory(AppPaths.Root);
-                Rectangle r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                Rectangle r = WindowState == FormWindowState.Normal ? Bounds : base.RestoreBounds;
                 File.WriteAllText(boundsFile, string.Join(",", new[]
                 {
                     r.X.ToString(), r.Y.ToString(), r.Width.ToString(), r.Height.ToString(),
