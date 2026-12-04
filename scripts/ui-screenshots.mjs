@@ -77,7 +77,21 @@ try {
         { id: 'm1', from: me.code, ts: now - 3600_000, text: 'Привет, Мария! Получилось установить LiteChat?' },
         { id: 'm2', from: maria.code, ts: now - 3500_000, text: 'Привет! Да, скачала apk, регистрация заняла пару секунд 🙌' },
         { id: 'm3', from: me.code, ts: now - 3400_000, text: 'Супер! Кидай свой код Дане, тоже подключим его.' },
-        { id: 'm4', from: maria.code, ts: now - 120_000, text: `Уже отправила! Мой код ${formatCode(maria.code)} — очень удобно 😊` },
+        { id: 'm4', from: maria.code, ts: now - 300_000, text: `Уже отправила! Мой код ${formatCode(maria.code)} — очень удобно 😊` },
+        {
+          id: 'm5', from: me.code, ts: now - 240_000, text: '', att: {
+            kind: 'image', fileId: 'aa11bb22cc33dd44', name: 'макет-экрана.png', mime: 'image/png', size: 148_320, chunks: 5,
+            hash: '0'.repeat(64), w: 640, h: 400,
+            thumb: 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs><rect width="640" height="400" rx="24" fill="url(#g)"/><rect x="70" y="80" width="500" height="240" rx="18" fill="rgba(255,255,255,0.22)"/><text x="320" y="210" font-family="sans-serif" font-size="34" font-weight="700" fill="#fff" text-anchor="middle">LiteChat 1.1</text></svg>'),
+          },
+        },
+        { id: 'm6', from: maria.code, ts: now - 200_000, text: '', callLog: { type: 'video', status: 'completed', dur: 754 } },
+        {
+          id: 'm7', from: maria.code, ts: now - 120_000, text: '', att: {
+            kind: 'voice', fileId: 'ee55ff44aa33bb22', name: 'Голосовое.webm', mime: 'audio/webm;codecs=opus',
+            size: 21_400, chunks: 1, hash: '0'.repeat(64), dur: 14,
+          },
+        },
       ],
       [danya.code]: [
         { id: 'd1', from: danya.code, ts: now - 600_000, text: 'Артём, привет! Это работает?' },
@@ -99,6 +113,15 @@ try {
   await page.click('#quick-theme');
   await page.waitForTimeout(150);
   await page.screenshot({ path: path.join(SHOTS, '05-chat-desktop-dark.png') });
+
+  // Incoming video call overlay (desktop)
+  await page.evaluate((code) => window.__litechatCalls.onSignal(code, { id: 'shot-call-1', op: 'invite', video: true }), maria.code);
+  await page.waitForSelector('#call-overlay:not(.hidden)');
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: path.join(SHOTS, '08-incoming-video-call.png') });
+  await page.click('#call-decline-btn');
+  await page.waitForSelector('#call-overlay.hidden');
+  await page.click('#quick-theme');
 
   // Mobile
   const mctx = await browser.newContext({

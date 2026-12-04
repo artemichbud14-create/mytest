@@ -102,6 +102,10 @@ namespace LiteChat
         private const string HostOrigin = "https://appassets.local";
         private readonly WebView2 webView;
         private readonly string boundsFile = Path.Combine(AppPaths.Root, "window.cfg");
+        private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+        private FileStream activeSaveStream;
+        private string activeSavePath;
+        private string activeSaveReqId;
 
         public MainForm()
         {
@@ -125,7 +129,11 @@ namespace LiteChat
             Controls.Add(webView);
             LoadWindowBounds();
             Shown += async (s, e) => await InitializeAsync();
-            FormClosing += (s, e) => SaveWindowBounds();
+            FormClosing += (s, e) =>
+            {
+                CloseSaveStream(false);
+                SaveWindowBounds();
+            };
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -169,6 +177,7 @@ namespace LiteChat
                     e.Handled = true;
                     OpenExternal(e.Uri);
                 };
+                core.PermissionRequested += OnPermissionRequested;
                 core.WebMessageReceived += OnWebMessageReceived;
 
                 webView.Source = new Uri(HostOrigin + "/index.html");
@@ -242,19 +251,70 @@ namespace LiteChat
             }
         }
 
+        private void OnPermissionRequested(object sender, CoreWebView2PermissionRequestedEventArgs e)
+        {
+            if (e.Uri.StartsWith(HostOrigin + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (e.PermissionKind == CoreWebView2PermissionKind.Microphone ||
+                    e.PermissionKind == CoreWebView2PermissionKind.Camera)
+                {
+                    e.State = CoreWebView2PermissionState.Allow;
+                    e.Handled = true;
+                    return;
+                }
+                // Kind 14 = Screen in newer WebView2 runtimes (not present in all SDK enums).
+                if ((int)e.PermissionKind == 14)
+                {
+                    e.State = CoreWebView2PermissionState.Allow;
+                    e.Handled = true;
+                    return;
+                }
+            }
+            if (e.PermissionKind == CoreWebView2PermissionKind.Microphone ||
+                e.PermissionKind == CoreWebView2PermissionKind.Camera ||
+                e.PermissionKind == CoreWebView2PermissionKind.Geolocation)
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.Handled = true;
+            }
+        }
+
+        private void PostJson(object obj)
+        {
+            if (webView.CoreWebView2 != null)
+                webView.CoreWebView2.PostWebMessageAsJson(json.Serialize(obj));
+        }
+
+        private static string GetStr(Dictionary<string, object> msg, string key, string fallback = "")
+        {
+            return msg.ContainsKey(key) && msg[key] != null ? Convert.ToString(msg[key]) : fallback;
+        }
+
+        private void CloseSaveStream(bool deletePartial)
+        {
+            if (activeSaveStream == null) return;
+            try { activeSaveStream.Flush(); } catch { }
+            try { activeSaveStream.Dispose(); } catch { }
+            activeSaveStream = null;
+            if (deletePartial && !string.IsNullOrEmpty(activeSavePath))
+            {
+                try { if (File.Exists(activeSavePath)) File.Delete(activeSavePath); } catch { }
+            }
+            activeSavePath = null;
+            activeSaveReqId = null;
+        }
+
         private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             try
             {
-                var serializer = new JavaScriptSerializer { MaxJsonLength = 5 * 1024 * 1024 };
-                var msg = serializer.Deserialize<Dictionary<string, object>>(e.WebMessageAsJson);
+                var msg = json.Deserialize<Dictionary<string, object>>(e.WebMessageAsJson);
                 if (msg == null || !msg.ContainsKey("type")) return;
                 string type = Convert.ToString(msg["type"]);
                 if (type == "saveBackup")
                 {
-                    string filename = msg.ContainsKey("filename") ? Convert.ToString(msg["filename"]) : "litechat-backup.txt";
-                    foreach (char c in Path.GetInvalidFileNameChars()) filename = filename.Replace(c, '_');
-                    string content = msg.ContainsKey("content") ? Convert.ToString(msg["content"]) : "";
+                    string filename = SanitizeFileName(GetStr(msg, "filename", "litechat-backup.txt"));
+                    string content = GetStr(msg, "content");
                     using (var dlg = new SaveFileDialog
                     {
                         Title = "Сохранить ключ восстановления LiteChat",
@@ -267,15 +327,87 @@ namespace LiteChat
                         if (dlg.ShowDialog(this) == DialogResult.OK)
                         {
                             File.WriteAllText(dlg.FileName, content, new UTF8Encoding(true));
-                            webView.CoreWebView2.PostWebMessageAsJson("{\"type\":\"toast\",\"text\":\"Резервный ключ сохранён\"}");
+                            PostJson(new { type = "toast", text = "Резервный ключ сохранён" });
                         }
                     }
+                }
+                else if (type == "saveFileBegin")
+                {
+                    string reqId = GetStr(msg, "reqId");
+                    if (activeSaveStream != null)
+                    {
+                        PostJson(new { type = "saveFileReady", reqId, ok = false });
+                        return;
+                    }
+                    string filename = SanitizeFileName(GetStr(msg, "filename", "file.bin"));
+                    string ext = Path.GetExtension(filename);
+                    string filter = string.IsNullOrEmpty(ext)
+                        ? "Все файлы (*.*)|*.*"
+                        : string.Format("{0} (*{1})|*{1}|Все файлы (*.*)|*.*", ext.TrimStart('.').ToUpperInvariant(), ext);
+                    using (var dlg = new SaveFileDialog
+                    {
+                        Title = "Сохранить файл из LiteChat",
+                        Filter = filter,
+                        FileName = filename,
+                        AddExtension = true,
+                    })
+                    {
+                        if (dlg.ShowDialog(this) == DialogResult.OK)
+                        {
+                            try
+                            {
+                                activeSavePath = dlg.FileName;
+                                activeSaveReqId = reqId;
+                                activeSaveStream = new FileStream(activeSavePath, FileMode.Create, FileAccess.Write, FileShare.None);
+                                PostJson(new { type = "saveFileReady", reqId, ok = true });
+                            }
+                            catch (Exception openEx)
+                            {
+                                CloseSaveStream(true);
+                                PostJson(new { type = "saveFileReady", reqId, ok = false });
+                                MessageBox.Show(this, "Не удалось создать файл:\n" + openEx.Message, "LiteChat", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                        }
+                        else
+                        {
+                            PostJson(new { type = "saveFileReady", reqId, ok = false });
+                        }
+                    }
+                }
+                else if (type == "saveFileChunk")
+                {
+                    string reqId = GetStr(msg, "reqId");
+                    if (activeSaveStream != null && reqId == activeSaveReqId)
+                    {
+                        byte[] bytes = Convert.FromBase64String(GetStr(msg, "d"));
+                        activeSaveStream.Write(bytes, 0, bytes.Length);
+                    }
+                }
+                else if (type == "saveFileEnd")
+                {
+                    string reqId = GetStr(msg, "reqId");
+                    CloseSaveStream(false);
+                    PostJson(new { type = "fileSaved", reqId, ok = true });
+                }
+                else if (type == "saveFileCancel")
+                {
+                    string reqId = GetStr(msg, "reqId");
+                    CloseSaveStream(true);
+                    PostJson(new { type = "fileSaved", reqId, ok = false, error = "Сохранение отменено" });
                 }
             }
             catch (Exception ex)
             {
+                CloseSaveStream(true);
                 MessageBox.Show(this, "Не удалось сохранить файл:\n" + ex.Message, "LiteChat", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "file";
+            foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+            return name;
         }
 
         private static void OpenExternal(string url)

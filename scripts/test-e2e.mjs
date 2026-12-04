@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import * as mqtt from 'mqtt';
-import { BROKERS, createIdentity, formatCode } from '../web/src/core.js';
+import { BROKERS, bytesToHex, createIdentity, formatCode, randomBytes, sha256 } from '../web/src/core.js';
 import { createStore } from '../web/src/store.js';
 import { createChatEngine } from '../web/src/network.js';
 
@@ -33,7 +33,11 @@ async function run() {
   storeA.setAccount(alice);
   storeB.setAccount(bob);
 
-  const engA = createChatEngine({ store: storeA, mqttLib: mqtt, brokers });
+  const callSignalsA = [];
+  const engA = createChatEngine({
+    store: storeA, mqttLib: mqtt, brokers,
+    onEvent: (t, d) => { if (t === 'call-signal') callSignalsA.push(d.signal); },
+  });
   const engB = createChatEngine({ store: storeB, mqttLib: mqtt, brokers });
 
   try {
@@ -64,6 +68,34 @@ async function run() {
     await engA.sendMessage(bob.code, 'Ответ Алисы ✅');
     await waitFor(() => storeB.getMessages(alice.code).some((m) => m.text === 'Ответ Алисы ✅'), 15_000);
 
+    // 1) Live encrypted chunked file transfer (40 KiB -> 2 retained chunks)
+    const payload = randomBytes(40 * 1024);
+    const expectedHash = bytesToHex(await sha256(payload));
+    const { message: sentFile } = await engB.sendAttachment(
+      alice.code,
+      payload,
+      { kind: 'file', name: 'e2e-live.bin', mime: 'application/octet-stream' },
+      { caption: 'Файл через облако' },
+    );
+    await waitFor(() => storeA.getMessages(bob.code).some((m) => m.id === sentFile.id), 20_000);
+    const gotFileMsg = storeA.getMessages(bob.code).find((m) => m.id === sentFile.id);
+    assert.equal(gotFileMsg.att.name, 'e2e-live.bin');
+    const downloaded = await engA.downloadFile(bob.code, gotFileMsg.att, { timeoutMs: 30_000 });
+    assert.equal(bytesToHex(await sha256(downloaded)), expectedHash, 'Live file SHA-256 must match');
+    console.log('Live encrypted file upload + download verified (SHA-256 OK).');
+
+    // 2) Live WebRTC call signaling over encrypted DM channel
+    const callId = `e2e_${Date.now()}`;
+    await engB.sendCallSignal(alice.code, { id: callId, op: 'invite', video: true });
+    await waitFor(() => callSignalsA.some((s) => s.id === callId && s.op === 'invite' && s.video === true), 15_000);
+    await engA.sendCallSignal(bob.code, { id: callId, op: 'reject', reason: 'declined' });
+    await engB.sendMessage(alice.code, '', { callLog: { type: 'video', status: 'cancelled', dur: 0 } });
+    await waitFor(
+      () => storeA.getMessages(bob.code).some((m) => m.callLog?.status === 'cancelled'),
+      15_000,
+    );
+    console.log('Live WebRTC call signaling (invite/reject) + call history entry delivered.');
+
     // Wait for retained log to flush before testing offline restore.
     await sleep(4000);
     const restoredStore = createStore();
@@ -76,10 +108,17 @@ async function run() {
         20_000,
       );
       console.log('Offline history synced from retained cloud log to restored device.');
+      const restoredFileMsg = restoredStore.getMessages(bob.code).find((m) => m.id === sentFile.id);
+      assert.ok(restoredFileMsg?.att, 'Restored device received file metadata offline');
+      const restoredBytes = await engRestored.downloadFile(bob.code, restoredFileMsg.att, { timeoutMs: 30_000 });
+      assert.equal(bytesToHex(await sha256(restoredBytes)), expectedHash, 'Restored device file download OK');
+      console.log('Restored device downloaded & verified file chunks from cloud.');
     } finally {
       engRestored.stop();
     }
-    console.log('✅ Live E2E test passed!');
+    // Clean up retained test file chunks so we don't leave blobs on public brokers
+    await engB.clearRemoteFiles(alice.code);
+    console.log('✅ Live E2E test passed (chat + files + offline restore + call log)!');
   } finally {
     engA.stop();
     engB.stop();

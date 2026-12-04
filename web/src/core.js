@@ -17,6 +17,87 @@ export const BROKERS = [
   'wss://test.mosquitto.org:8081/mqtt',
 ];
 
+export const CHUNK_SIZE = 32 * 1024; // 32 KiB raw -> ~60 KiB encrypted wire packet (safe on all public brokers)
+export const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MiB per file
+export const MAX_VOICE_SECONDS = 120;
+
+export const DEFAULT_ICE_SERVERS = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  // Public community TURN relay (helps when direct P2P is blocked by symmetric NAT).
+  { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+];
+
+/** Optional custom TURN from settings: "turn:host:3478|user|pass" */
+export function buildIceServers(customTurn) {
+  const servers = [...DEFAULT_ICE_SERVERS];
+  if (customTurn && typeof customTurn.url === 'string' && customTurn.url.startsWith('turn')) {
+    servers.unshift({
+      urls: customTurn.url,
+      username: customTurn.username || '',
+      credential: customTurn.credential || '',
+    });
+  }
+  return servers;
+}
+
+export function formatBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} Б`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0).replace('.', ',')} КБ`;
+  return `${(v / (1024 * 1024)).toFixed(1).replace('.', ',')} МБ`;
+}
+
+export function formatDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+export function sanitizeFilename(name, fallback = 'file') {
+  const clean = String(name || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
+  return (clean || fallback).slice(0, 120);
+}
+
+export function cleanAttachment(att) {
+  if (!att || typeof att !== 'object') return null;
+  const kinds = ['voice', 'image', 'video', 'audio', 'file'];
+  if (!kinds.includes(att.kind)) return null;
+  if (typeof att.fileId !== 'string' || !/^[0-9a-f]{12,32}$/.test(att.fileId)) return null;
+  const chunks = Math.max(1, Math.min(1024, Number(att.chunks) || 1));
+  const thumb = typeof att.thumb === 'string' && att.thumb.startsWith('data:image/') && att.thumb.length < 24_000
+    ? att.thumb
+    : undefined;
+  return {
+    kind: att.kind,
+    fileId: att.fileId,
+    name: sanitizeFilename(att.name, att.kind === 'voice' ? 'Голосовое.webm' : 'file'),
+    mime: String(att.mime || 'application/octet-stream').slice(0, 80),
+    size: Math.max(0, Math.min(MAX_FILE_SIZE * 4, Number(att.size) || 0)),
+    chunks,
+    hash: typeof att.hash === 'string' ? att.hash.slice(0, 64) : '',
+    dur: Number(att.dur) > 0 ? Math.round(Number(att.dur) * 10) / 10 : undefined,
+    w: Number(att.w) > 0 ? Math.min(10000, Number(att.w)) : undefined,
+    h: Number(att.h) > 0 ? Math.min(10000, Number(att.h)) : undefined,
+    ...(thumb ? { thumb } : {}),
+  };
+}
+
+export function cleanCallLog(log) {
+  if (!log || typeof log !== 'object') return null;
+  if (!['audio', 'video'].includes(log.type)) return null;
+  if (!['completed', 'missed', 'declined', 'cancelled', 'busy', 'failed'].includes(log.status)) return null;
+  return {
+    type: log.type,
+    status: log.status,
+    dur: Math.max(0, Math.min(86400, Number(log.dur) || 0)),
+  };
+}
+
 const B32_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -31,7 +112,10 @@ function getCrypto() {
 
 export function randomBytes(len) {
   const b = new Uint8Array(len);
-  getCrypto().getRandomValues(b);
+  const cryptoObj = getCrypto();
+  for (let i = 0; i < len; i += 65536) {
+    cryptoObj.getRandomValues(b.subarray(i, Math.min(len, i + 65536)));
+  }
   return b;
 }
 

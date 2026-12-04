@@ -1,3 +1,5 @@
+import { cleanAttachment, cleanCallLog, formatBytes, formatDuration } from './core.js';
+
 const STORAGE_KEY = 'litechat.state.v1';
 const MAX_LOCAL_MSGS_PER_CHAT = 400;
 export const MAX_SYNC_MSGS = 120;
@@ -30,7 +32,7 @@ export function createStore(storage) {
     contacts: {},
     messages: {},
     readMarkers: {},
-    settings: { theme: 'system', sound: true },
+    settings: { theme: 'system', sound: true, turn: { url: '', username: '', credential: '' } },
   };
 
   try {
@@ -77,6 +79,22 @@ export function createStore(storage) {
     arr.sort((a, b) => (a.ts - b.ts) || a.id.localeCompare(b.id));
     if (arr.length > MAX_LOCAL_MSGS_PER_CHAT) arr.splice(0, arr.length - MAX_LOCAL_MSGS_PER_CHAT);
     return arr;
+  }
+
+  function normalizeMessage(msg) {
+    if (!msg || typeof msg.id !== 'string') return null;
+    const att = cleanAttachment(msg.att);
+    const callLog = cleanCallLog(msg.callLog);
+    const text = String(msg.text || '').slice(0, 4000);
+    if (!text.trim() && !att && !callLog) return null;
+    return {
+      id: msg.id.slice(0, 40),
+      from: msg.from,
+      ts: Number(msg.ts) || Date.now(),
+      text,
+      ...(att ? { att } : {}),
+      ...(callLog ? { callLog } : {}),
+    };
   }
 
   return {
@@ -147,15 +165,10 @@ export function createStore(storage) {
     },
 
     addMessage(friendCode, msg) {
-      if (!msg || !msg.id || typeof msg.text !== 'string') return false;
+      const clean = normalizeMessage(msg);
+      if (!clean) return false;
       const list = state.messages[friendCode] || (state.messages[friendCode] = []);
-      if (list.some((m) => m.id === msg.id)) return false;
-      const clean = {
-        id: String(msg.id).slice(0, 40),
-        from: msg.from,
-        ts: Number(msg.ts) || Date.now(),
-        text: msg.text.slice(0, 4000),
-      };
+      if (list.some((m) => m.id === clean.id)) return false;
       list.push(clean);
       sortMessages(list);
       save();
@@ -168,16 +181,11 @@ export function createStore(storage) {
       const list = state.messages[friendCode] || (state.messages[friendCode] = []);
       const ids = new Set(list.map((m) => m.id));
       let added = 0;
-      for (const m of incoming) {
-        if (!m || typeof m.id !== 'string' || typeof m.text !== 'string') continue;
-        if (ids.has(m.id)) continue;
+      for (const raw of incoming) {
+        const m = normalizeMessage(raw);
+        if (!m || ids.has(m.id)) continue;
         ids.add(m.id);
-        list.push({
-          id: m.id.slice(0, 40),
-          from: m.from,
-          ts: Number(m.ts) || Date.now(),
-          text: m.text.slice(0, 4000),
-        });
+        list.push(m);
         added++;
       }
       if (added > 0) {
@@ -194,7 +202,7 @@ export function createStore(storage) {
       let bytes = 2;
       for (let i = all.length - 1; i >= 0 && selected.length < MAX_SYNC_MSGS; i--) {
         const m = all[i];
-        const size = m.text.length * 2 + 80;
+        const size = JSON.stringify(m).length + 80;
         if (bytes + size > MAX_SYNC_BYTES && selected.length > 0) break;
         bytes += size;
         selected.unshift(m);
@@ -255,4 +263,30 @@ export function createStore(storage) {
       emit('unread', { friendCode, unread: c.unread });
     },
   };
+}
+
+export function messagePreview(m, myCode) {
+  if (!m) return '';
+  const prefix = m.from === myCode ? 'Вы: ' : '';
+  if (m.callLog) {
+    const label = m.callLog.type === 'video' ? 'Видеозвонок' : 'Аудиозвонок';
+    const st = m.callLog.status === 'completed'
+      ? formatDuration(m.callLog.dur)
+      : ({ missed: 'пропущенный', declined: 'отклонён', cancelled: 'отменён', busy: 'занято', failed: 'не удался' }[m.callLog.status] || '');
+    return `${m.callLog.type === 'video' ? '📹' : '📞'} ${label}${st ? ' · ' + st : ''}`;
+  }
+  if (m.att) {
+    const a = m.att;
+    const label = a.kind === 'voice'
+      ? `🎙 Голосовое сообщение${a.dur ? ` (${formatDuration(a.dur)})` : ''}`
+      : a.kind === 'image'
+        ? `📷 Фото${a.name && !/^image/i.test(a.name) ? ': ' + a.name : ''}`
+        : a.kind === 'video'
+          ? `🎬 Видео: ${a.name}`
+          : a.kind === 'audio'
+            ? `🎵 Аудио: ${a.name}`
+            : `📎 ${a.name} (${formatBytes(a.size)})`;
+    return prefix + label + (m.text.trim() ? ` — ${m.text.replace(/\s+/g, ' ')}` : '');
+  }
+  return prefix + m.text.replace(/\s+/g, ' ');
 }
