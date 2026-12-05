@@ -5,9 +5,9 @@
     <AssemblyName>LiteChat</AssemblyName>
     <RootNamespace>LiteChat</RootNamespace>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
-    <Version>1.1.1</Version>
-    <FileVersion>1.1.1.0</FileVersion>
-    <AssemblyVersion>1.1.1.0</AssemblyVersion>
+    <Version>1.1.2</Version>
+    <FileVersion>1.1.2.0</FileVersion>
+    <AssemblyVersion>1.1.2.0</AssemblyVersion>
     <Product>LiteChat</Product>
     <Description>LiteChat — лёгкий мессенджер с кодами друзей</Description>
     <Company>LiteChat</Company>
@@ -25,6 +25,7 @@
     <Reference Include="System.Drawing" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Management" />
     <Reference Include="Microsoft.CSharp" />
   </ItemGroup>
 

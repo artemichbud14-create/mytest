@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: v1.1.1
+  RELEASE_TAG: v1.1.2
 
 jobs:
   verify:
@@ -109,6 +109,35 @@ jobs:
           Copy-Item $exe out/LiteChat.exe
           Get-Item out/LiteChat.exe | Select-Object Name, Length
           (Get-FileHash out/LiteChat.exe -Algorithm SHA256).Hash
+      - name: Smoke-launch LiteChat.exe (real WebView2 boot & app load)
+        shell: powershell
+        run: |
+          trap { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          $ErrorActionPreference = "Stop"
+          $exePath = (Resolve-Path "out/LiteChat.exe").Path
+          $resFile = Join-Path $env:TEMP "litechat-smoke-ci.json"
+          if (Test-Path $resFile) { Remove-Item $resFile -Force }
+          $env:LITECHAT_SMOKE_RESULT = $resFile
+          $proc = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
+          if (-not $proc.WaitForExit(90000)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
+            if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
+            throw "LiteChat.exe smoke launch timed out after 90s"
+          }
+          $proc.WaitForExit()
+          $code = $proc.ExitCode
+          Write-Host "Exit code: $code"
+          $raw = if (Test-Path $resFile) { Get-Content $resFile -Raw } else { "<no result file>" }
+          Write-Host "Smoke JSON: $raw"
+          if ($code -ne 0) {
+            $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
+            if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
+            throw "LiteChat.exe smoke launch failed (exit $code): $raw"
+          }
+          $json = $raw | ConvertFrom-Json
+          if (-not $json.ok) { throw "Smoke result not ok: $raw" }
+          Write-Host "::notice::LiteChat.exe booted in WebView2 OK: runtime=$($json.runtime), detail=$($json.detail)"
       - uses: actions/upload-artifact@v6
         with:
           name: LiteChat-Windows-exe
@@ -211,7 +240,16 @@ jobs:
           cd release
           sha256sum LiteChat.exe LiteChat.apk LiteChat.html > SHA256SUMS.txt
           cat > NOTES.md <<'EOF'
-          ## LiteChat 1.1.1 — исправление видео в звонках и показа экрана
+          ## LiteChat 1.1.2 — исправление запуска на Windows (0x8007139F) и видео в звонках
+
+          ### 🪟 Исправлено в 1.1.2 — запуск LiteChat.exe на Windows
+          - Устранён сбой запуска **`0x8007139F (ERROR_INVALID_STATE)`** при инициализации WebView2:
+            - обнаружение уже запущенной старой копии LiteChat (можно закрыть её или переключиться на неё) и очистка только своих зависших процессов `msedgewebview2.exe` и lock-файлов — **аккаунт и переписка не удаляются**;
+            - до 5 автоматических попыток запуска с пересозданием контрола WebView2 и ожиданием раскладки развёрнутого окна;
+            - автоматический переход на программный рендеринг (`--disable-gpu`) в RDP/ВМ и при сбое GPU (камера и показ экрана продолжают работать);
+            - автовосстановление окна, если процесс WebView2 упал при переподключении по RDP;
+            - если запуск всё же не удался — понятное окно на русском: **«Повторить»**, **«Открыть в браузере»**, **«Обновить WebView2»**, **«Новый профиль (с копией)»** и **«Копировать диагностику»** (лог также пишется в `%LOCALAPPDATA%\LiteChat\startup-error.log`).
+          - В CI добавлен реальный запуск `LiteChat.exe --smoke-test` на Windows: проверяется инициализация WebView2, загрузка приложения и доступность WebCrypto.
 
           ### 🔥 Исправлено в 1.1.1 (важное обновление)
           - **Видео и показ экрана теперь видны на обоих устройствах (ПК ↔ телефон):** устранена взаимная блокировка SDP-предложений (glare) при принятии звонка — добавлен корректный `rollback` и строгая очерёдность сигналов.
@@ -253,9 +291,9 @@ jobs:
           {
             ls -lh
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.1" --notes-file NOTES.md
+              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.2" --notes-file NOTES.md
             else
-              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.1" --notes-file NOTES.md
+              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.2" --notes-file NOTES.md
             fi
             gh release upload "$RELEASE_TAG" LiteChat.exe LiteChat.apk LiteChat.html SHA256SUMS.txt --clobber
             gh release view "$RELEASE_TAG"
