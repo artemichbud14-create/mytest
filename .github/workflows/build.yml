@@ -112,10 +112,30 @@ jobs:
       - name: Smoke-launch LiteChat.exe (manifest/DPI, Cyrillic UDF, renamed-copy takeover)
         shell: pwsh
         run: |
-          trap { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
           $ErrorActionPreference = "Stop"
           $exePath = (Resolve-Path "out/LiteChat.exe").Path
           $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
+          $res1 = Join-Path $env:TEMP "litechat-smoke-base.json"
+          $resHold = Join-Path $env:TEMP "litechat-smoke-hold.json"
+          $resTake = Join-Path $env:TEMP "litechat-smoke-takeover.json"
+          $resReuse = Join-Path $env:TEMP "litechat-smoke-reuse.json"
+          trap {
+            $msg = $_.Exception.Message -replace "`r|`n", " | "
+            Write-Host "::error::SMOKE FAIL: $msg"
+            foreach ($rf in @($res1, $resHold, $resTake, $resReuse)) {
+              if (Test-Path $rf) {
+                $c = (Get-Content $rf -Raw) -replace "`r|`n", " "
+                if ($c.Length -gt 1500) { $c = $c.Substring(0, 1500) }
+                Write-Host "::error::$(Split-Path $rf -Leaf): $c"
+              }
+            }
+            if (Test-Path $logFile) {
+              $tail = ((Get-Content $logFile -Tail 40) -join " | ") -replace "%", "%25"
+              if ($tail.Length -gt 3000) { $tail = $tail.Substring($tail.Length - 3000) }
+              Write-Host "::error::startup-error.log: $tail"
+            }
+            exit 1
+          }
 
           function Assert-Smoke([string]$ResPath, [string]$Label) {
             $raw = if (Test-Path $ResPath) { Get-Content $ResPath -Raw } else { "<no result file>" }
