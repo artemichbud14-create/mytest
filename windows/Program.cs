@@ -53,6 +53,12 @@ namespace LiteChat
                 StartupOptions.UserDataDir = Environment.GetEnvironmentVariable("LITECHAT_SMOKE_UDF");
                 if (string.IsNullOrWhiteSpace(StartupOptions.UserDataDir))
                     StartupOptions.UserDataDir = Path.Combine(Path.GetTempPath(), "LiteChatSmoke-" + stamp);
+                try
+                {
+                    Directory.CreateDirectory(StartupOptions.UserDataDir);
+                    StartupOptions.UserDataDir = InstanceGuard.CanonicalizeUserDataDir(StartupOptions.UserDataDir);
+                }
+                catch { }
                 StartupOptions.SmokeResultFile = Environment.GetEnvironmentVariable("LITECHAT_SMOKE_RESULT");
                 if (string.IsNullOrWhiteSpace(StartupOptions.SmokeResultFile))
                     StartupOptions.SmokeResultFile = Path.Combine(Path.GetTempPath(), "litechat-smoke-" + stamp + ".json");
@@ -231,6 +237,28 @@ namespace LiteChat
         [DllImport("user32.dll")]
         public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr dpiContext);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        /// <summary>Expands 8.3 short names (e.g. RUNNER~1 / ARTEM~1) so UDF comparison matches Chromium's canonical path.</summary>
+        public static string ToLongPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return path;
+            try
+            {
+                var sb = new StringBuilder(1024);
+                uint len = GetLongPathName(path, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) return sb.ToString();
+                if (len > 0)
+                {
+                    sb = new StringBuilder((int)len + 2);
+                    if (GetLongPathName(path, sb, (uint)sb.Capacity) > 0) return sb.ToString();
+                }
+            }
+            catch { }
+            return path;
+        }
+
         public static string GetDpiAwarenessMode()
         {
             try
@@ -265,7 +293,23 @@ namespace LiteChat
             p = p.Replace("${local_app_data}", Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
                  .Replace("${user_profile}", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             try { p = Path.GetFullPath(p); } catch { }
+            p = NativeMethods.ToLongPath(p);
+            if (p.StartsWith(@"\\?\", StringComparison.Ordinal)) p = p.Substring(4);
             return p.TrimEnd('\\');
+        }
+
+        /// <summary>Returns the canonical long path for a UDF (creating it first so 8.3 segments expand).</summary>
+        public static string CanonicalizeUserDataDir(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return raw;
+            string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'))
+                .Replace("${local_app_data}", Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
+                .Replace("${user_profile}", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            string full = Path.GetFullPath(expanded);
+            try { Directory.CreateDirectory(full); } catch { }
+            string longPath = NativeMethods.ToLongPath(full);
+            if (longPath.StartsWith(@"\\?\", StringComparison.Ordinal)) longPath = longPath.Substring(4);
+            return longPath.TrimEnd('\\');
         }
 
         private static List<Wv2Proc> QueryOurWebView2()
@@ -561,8 +605,8 @@ namespace LiteChat
             initInProgress = true;
             try
             {
-                string userData = AppPaths.EffectiveUserDataDir;
-                Directory.CreateDirectory(userData);
+                string userData = InstanceGuard.CanonicalizeUserDataDir(AppPaths.EffectiveUserDataDir);
+                if (!string.IsNullOrWhiteSpace(StartupOptions.UserDataDir)) StartupOptions.UserDataDir = userData;
                 if (SystemInformation.TerminalServerSession) forceSoftwareGpu = true;
                 currentBrowserArgs = BuildBrowserArgs();
 

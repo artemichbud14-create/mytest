@@ -115,10 +115,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $exePath = (Resolve-Path "out/LiteChat.exe").Path
           $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
-          $res1 = Join-Path $env:TEMP "litechat-smoke-base.json"
-          $resHold = Join-Path $env:TEMP "litechat-smoke-hold.json"
-          $resTake = Join-Path $env:TEMP "litechat-smoke-takeover.json"
-          $resReuse = Join-Path $env:TEMP "litechat-smoke-reuse.json"
+          $tmpLong = [System.IO.Path]::GetTempPath()
+          $res1 = Join-Path $tmpLong "litechat-smoke-base.json"
+          $resHold = Join-Path $tmpLong "litechat-smoke-hold.json"
+          $resTake = Join-Path $tmpLong "litechat-smoke-takeover.json"
+          $resReuse = Join-Path $tmpLong "litechat-smoke-reuse.json"
           trap {
             $msg = $_.Exception.Message -replace "`r|`n", " | "
             Write-Host "::error::SMOKE FAIL: $msg"
@@ -151,7 +152,8 @@ jobs:
           }
 
           # 1. Baseline real WebView2 boot
-          $res1 = Join-Path $env:TEMP "litechat-smoke-base.json"
+          $tmpLong = [System.IO.Path]::GetTempPath()
+          $res1 = Join-Path $tmpLong "litechat-smoke-base.json"
           Remove-Item $res1 -Force -ErrorAction SilentlyContinue
           $env:LITECHAT_SMOKE_RESULT = $res1
           Remove-Item Env:\LITECHAT_SMOKE_UDF -ErrorAction SilentlyContinue
@@ -168,9 +170,9 @@ jobs:
           $renamedExe = Join-Path $cyrRoot "LiteChat (1).exe"
           New-Item -ItemType Directory -Force -Path $cyrUdf | Out-Null
           Copy-Item $exePath $renamedExe -Force
-          $resHold = Join-Path $env:TEMP "litechat-smoke-hold.json"
-          $resTake = Join-Path $env:TEMP "litechat-smoke-takeover.json"
-          $resReuse = Join-Path $env:TEMP "litechat-smoke-reuse.json"
+          $resHold = Join-Path $tmpLong "litechat-smoke-hold.json"
+          $resTake = Join-Path $tmpLong "litechat-smoke-takeover.json"
+          $resReuse = Join-Path $tmpLong "litechat-smoke-reuse.json"
           Remove-Item $resHold, $resTake, $resReuse -Force -ErrorAction SilentlyContinue
           $env:LITECHAT_SMOKE_UDF = $cyrUdf
           $env:LITECHAT_SMOKE_KEEP_UDF = "1"
