@@ -14,7 +14,7 @@ function pickRecorderMime() {
   return '';
 }
 
-export function createVoiceRecorder({ onTick = () => {}, onAutoStop = () => {} } = {}) {
+export function createVoiceRecorder({ onTick = () => {}, onAutoStop = () => {}, getMaxSeconds = null } = {}) {
   let stream = null;
   let recorder = null;
   let chunks = [];
@@ -84,7 +84,8 @@ export function createVoiceRecorder({ onTick = () => {}, onAutoStop = () => {} }
       tickTimer = setInterval(() => {
         const sec = (performance.now() - startedAt) / 1000;
         onTick(sec, readLevel());
-        if (sec >= MAX_VOICE_SECONDS && recorder?.state === 'recording') {
+        const limit = getMaxSeconds?.() || MAX_VOICE_SECONDS;
+        if (sec >= limit && recorder?.state === 'recording') {
           onAutoStop();
         }
       }, 100);

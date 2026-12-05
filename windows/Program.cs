@@ -1047,19 +1047,23 @@ namespace LiteChat
                     string content = GetStr(msg, "content");
                     using (var dlg = new SaveFileDialog
                     {
-                        Title = "Сохранить ключ восстановления LiteChat",
-                        Filter = "Текстовый файл (*.txt)|*.txt",
+                        Title = "Сохранить файл LiteChat",
+                        Filter = "Все файлы (*.*)|*.*|Текстовый файл (*.txt)|*.txt",
                         FileName = filename,
-                        AddExtension = true,
+                        AddExtension = false,
                         DefaultExt = "txt",
                     })
                     {
                         if (dlg.ShowDialog(this) == DialogResult.OK)
                         {
-                            File.WriteAllText(dlg.FileName, content, new UTF8Encoding(true));
-                            PostJson(new { type = "toast", text = "Резервный ключ сохранён" });
+                            File.WriteAllText(dlg.FileName, content, new UTF8Encoding(false));
+                            PostJson(new { type = "toast", text = "Файл сохранён: " + Path.GetFileName(dlg.FileName) });
                         }
                     }
+                }
+                else if (type == "openExternal")
+                {
+                    OpenExternal(GetStr(msg, "url"));
                 }
                 else if (type == "saveFileBegin")
                 {

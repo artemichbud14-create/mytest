@@ -17,9 +17,13 @@ import { createChatEngine } from './network.js';
 import { createFileManager, handleNativeFileMessage } from './files.js';
 import { createVoicePlayer, createVoiceRecorder } from './voice.js';
 import { createCallManager } from './call.js';
+import { FREE_LIMITS, PREMIUM_THEMES, createEntitlementManager, parseAdminInvite } from './premium.js';
+import { badgeHtml, createPremiumUI } from './premium-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const store = createStore();
+const entitlements = createEntitlementManager(window.localStorage);
+let premiumUI = null;
 const isAndroidNative = typeof window.LiteChatAndroid !== 'undefined';
 const isWindowsNative = typeof window.chrome !== 'undefined' && !!window.chrome.webview;
 const isNative = isAndroidNative || isWindowsNative;
@@ -45,6 +49,32 @@ const blobUrls = new Map(); // fileId -> objectURL
 const prefetched = new Set(); // fileId currently/already requested
 const fileDlState = new Map(); // fileId -> { state: 'downloading'|'error', progress, error }
 const voiceStates = new Map(); // msgId -> { playing, current, duration, speed }
+
+/* ---------------- Entitlements & limits ---------------- */
+function myEntitlements() {
+  return entitlements.getEntitlementsSync(store.account?.code || '', {
+    licenseToken: store.settings.premiumLicense || '',
+    adminCert: entitlements.adminSession && entitlements.adminSession.sub === store.account?.code ? entitlements.adminSession.cert : '',
+  });
+}
+function getMyLimits() { return myEntitlements()?.limits || FREE_LIMITS; }
+function syncLimitHints() {
+  const l = getMyLimits();
+  $('message-input').maxLength = l.messageMaxChars;
+  $('attach-btn').title = `Прикрепить файл (до ${Math.round(l.maxFileSize / 1048576)} МБ${l.maxFileSize > FREE_LIMITS.maxFileSize ? ' · 👑' : ''})`;
+  $('voice-btn').title = `Голосовое сообщение до ${Math.round(l.maxVoiceSeconds / 60)} мин${l.maxVoiceSeconds > FREE_LIMITS.maxVoiceSeconds ? ' · 👑' : ''}`;
+}
+function getMyProfileExtras() {
+  return {
+    bio: store.settings.bio || '',
+    prem: store.settings.premiumLicense || '',
+    adm: entitlements.adminSession && entitlements.adminSession.sub === store.account?.code ? entitlements.adminSession.cert : '',
+  };
+}
+function contactEntitlements(c) {
+  if (!c) return null;
+  return entitlements.getEntitlementsSync(c.code, { licenseToken: c.prem || '', adminCert: c.adm || '' });
+}
 
 /* ---------------- Utilities ---------------- */
 function escapeHtml(s) {
@@ -149,6 +179,38 @@ function downloadBackup() {
   toast('Ключ сохранён в файл');
 }
 
+function openExternal(url) {
+  if (!url || !/^(https?:\/\/|tg:)/i.test(url)) return;
+  if (isAndroidNative && window.LiteChatAndroid?.openExternalUrl) {
+    try { if (window.LiteChatAndroid.openExternalUrl(url)) return; } catch { /* fallback */ }
+  }
+  if (isWindowsNative) {
+    window.chrome.webview.postMessage({ type: 'openExternal', url });
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
+  if (isWindowsNative) {
+    window.chrome.webview.postMessage({ type: 'saveBackup', filename, content });
+    return;
+  }
+  if (isAndroidNative && window.LiteChatAndroid.saveTextFile) {
+    window.LiteChatAndroid.saveTextFile(filename, content);
+    return;
+  }
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 function playPop() {
   if (!store.settings.sound) return;
   try {
@@ -171,16 +233,53 @@ function playPop() {
 }
 
 /* ---------------- Theme ---------------- */
+function parseHexColor(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function mixHex(hex, target, amt) {
+  const c = parseHexColor(hex);
+  const t = parseHexColor(target);
+  if (!c || !t) return hex;
+  const ch = (a, b) => Math.round(a + (b - a) * amt);
+  return `rgb(${ch(c.r, t.r)}, ${ch(c.g, t.g)}, ${ch(c.b, t.b)})`;
+}
 function applyTheme() {
-  const pref = store.settings.theme || 'system';
-  const dark = pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  const limits = getMyLimits();
+  let pref = store.settings.theme || 'system';
+  const isPremTheme = PREMIUM_THEMES.some((t) => t.id === pref);
+  if (isPremTheme && !limits.premiumThemes) pref = 'system';
+  const dark = pref !== 'light' && (pref !== 'system' || window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const resolved = isPremTheme && limits.premiumThemes ? pref : (dark ? 'dark' : 'light');
+  const rootStyle = document.documentElement.style;
+  document.documentElement.setAttribute('data-theme', resolved);
+
+  const accentHex = limits.customAccent ? (store.settings.accent || '') : '';
+  const rgb = parseHexColor(accentHex);
+  if (rgb) {
+    const endColor = mixHex(accentHex, dark ? '#ffffff' : '#000000', dark ? 0.22 : -0.14);
+    const accentText = dark ? mixHex(accentHex, '#ffffff', 0.18) : accentHex;
+    rootStyle.setProperty('--accent', accentText);
+    rootStyle.setProperty('--accent-grad', `linear-gradient(135deg, ${accentHex} 0%, ${endColor} 100%)`);
+    rootStyle.setProperty('--bubble-out', `linear-gradient(135deg, ${accentHex}, ${endColor})`);
+    rootStyle.setProperty('--accent-soft', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${dark ? 0.22 : 0.14})`);
+    if ($('accent-custom')) $('accent-custom').value = accentHex;
+  } else {
+    for (const k of ['--accent', '--accent-grad', '--bubble-out', '--accent-soft']) rootStyle.removeProperty(k);
+  }
+
   $('quick-theme').querySelector('use').setAttribute('href', dark ? '#i-sun' : '#i-moon');
   document.querySelectorAll('#theme-seg button').forEach((b) => b.classList.toggle('active', b.dataset.theme === pref));
+  const surfaceColor = getComputedStyle(document.documentElement).getPropertyValue('--surface').trim() || (dark ? '#171a24' : '#ffffff');
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', dark ? '#171a24' : '#ffffff');
-  if (isAndroidNative && window.LiteChatAndroid.setThemeDark) {
-    try { window.LiteChatAndroid.setThemeDark(dark); } catch { /* not ready */ }
+  if (meta) meta.setAttribute('content', surfaceColor);
+  if (isAndroidNative) {
+    try {
+      if (window.LiteChatAndroid.setSystemBarColor) window.LiteChatAndroid.setSystemBarColor(surfaceColor, dark);
+      else window.LiteChatAndroid.setThemeDark?.(dark);
+    } catch { /* not ready */ }
   }
 }
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
@@ -252,6 +351,7 @@ const voicePlayer = createVoicePlayer({
 /* ---------------- Voice recorder ---------------- */
 const voiceBars = () => Array.from($('voice-bars').children);
 const voiceRecorder = createVoiceRecorder({
+  getMaxSeconds: () => getMyLimits().maxVoiceSeconds,
   onTick(sec, level) {
     $('voice-timer').textContent = formatDuration(sec);
     const bars = voiceBars();
@@ -282,7 +382,9 @@ function showCodeReady() {
 }
 function showApp() {
   showOnlyScreen('screen-app');
+  applyTheme();
   renderMe();
+  premiumUI?.refreshBadges();
   renderChatList();
   if (activeCode && !store.contacts[activeCode]) activeCode = null;
   if (activeCode) openChat(activeCode, { focus: false });
@@ -298,6 +400,7 @@ function renderMe() {
   av.setAttribute('style', avatarStyle(acc.code));
   $('my-code-value').textContent = formatCode(acc.code);
   $('settings-name').value = acc.name;
+  premiumUI?.refreshBadges();
   $('sound-toggle').checked = !!store.settings.sound;
   const turn = store.settings.turn || {};
   $('turn-url').value = turn.url || '';
@@ -350,7 +453,7 @@ function renderChatList() {
       <span class="avatar" style="${avatarStyle(c.code)}">${escapeHtml(initials(c.name, c.code))}<i class="presence-ring ${online ? '' : 'hidden'}"></i></span>
       <span class="chat-item-body">
         <span class="chat-item-top">
-          <span class="chat-item-name">${escapeHtml(c.name)}</span>
+          <span class="chat-item-name"><span class="ci-name">${escapeHtml(c.name)}</span>${badgeHtml(contactEntitlements(c))}</span>
           <span class="chat-item-time">${last ? fmtListTime(last.ts) : ''}</span>
         </span>
         <span class="chat-item-bottom">
@@ -403,6 +506,8 @@ function renderChatHeader() {
   const c = store.contacts[activeCode];
   if (!c) return;
   $('peer-name').textContent = c.name;
+  $('peer-badges').innerHTML = badgeHtml(contactEntitlements(c));
+  $('peer-info').title = c.bio ? `${c.bio}\nКод: ${formatCode(c.code)} (нажмите, чтобы скопировать)` : 'Нажмите, чтобы скопировать код друга';
   const av = $('peer-avatar');
   av.innerHTML = `${escapeHtml(initials(c.name, c.code))}<i class="presence-ring ${isOnline(c.code) ? '' : 'hidden'}" id="peer-online-ring"></i>`;
   av.setAttribute('style', avatarStyle(c.code));
@@ -640,8 +745,17 @@ function updateComposerButtons() {
 function stageFiles(fileList) {
   const arr = Array.from(fileList || []);
   if (!arr.length) return;
+  const limits = getMyLimits();
   for (const f of arr) {
-    if (pendingFiles.length >= 8) { toast('За один раз можно прикрепить до 8 файлов'); break; }
+    if (pendingFiles.length >= limits.maxBatchFiles) {
+      toast(`За один раз можно прикрепить до ${limits.maxBatchFiles} файлов${limits.maxBatchFiles > 8 ? ' (👑 Premium)' : ''}`);
+      break;
+    }
+    if (f.size > limits.maxFileSize) {
+      const hint = limits.maxFileSize < 50 * 1024 * 1024 ? ' — до 50 МБ с 👑 Premium' : '';
+      toast(`«${f.name}» больше ${formatBytes(limits.maxFileSize)}${hint}`, { duration: 3800 });
+      continue;
+    }
     pendingFiles.push({ file: f, id: Math.random().toString(36).slice(2) });
   }
   renderAttachPreview();
@@ -895,6 +1009,7 @@ function onCallState(s) {
   const contact = store.contacts[s.friendCode];
   const name = contact?.name || 'Друг';
   $('call-peer-name').textContent = name;
+  $('call-peer-badges').innerHTML = contact ? badgeHtml(contactEntitlements(contact)) : '';
   const av = $('call-avatar');
   av.textContent = initials(name, s.friendCode);
   av.setAttribute('style', avatarStyle(s.friendCode));
@@ -918,7 +1033,7 @@ function onCallState(s) {
   const showBadge = s.sharing || s.remoteSharing;
   $('call-sharing-badge').classList.toggle('hidden', !showBadge);
   $('call-sharing-badge').textContent = s.sharing
-    ? '🖥 Вы показываете экран'
+    ? `🖥 Вы показываете экран${s.hdSharing ? ' · 1080p60 👑' : ''}`
     : `🖥 ${name} показывает экран`;
   $('call-notice').classList.toggle('hidden', !s.notice);
   $('call-notice').textContent = s.notice || '';
@@ -1040,17 +1155,61 @@ function onEngineEvent(type, data) {
     if (data.friendCode === activeCode) renderMessages(false);
   } else if (type === 'call-signal') {
     calls?.onSignal(data.friendCode, data.signal);
+  } else if (type === 'directory') {
+    onEntitlementsChanged();
+    if (!$('modal-settings').classList.contains('hidden') && premiumUI?.activeTab === 'admin') premiumUI.renderAll();
+  } else if (type === 'premium-grant') {
+    premiumUI?.activateLicenseToken(data.token).then((ok) => {
+      if (ok) toast(`👑 ${store.contacts[data.friendCode]?.name || 'Администратор'} выдал(а) вам LiteChat Premium!`, { duration: 4500 });
+    }).catch(() => {});
+  } else if (type === 'admin-grant') {
+    (async () => {
+      try {
+        const { cert, jwk } = parseAdminInvite(data.invite);
+        const info = await entitlements.verifyAdminCert(cert);
+        if (!info.valid || info.sub !== store.account?.code) return;
+        await entitlements.activateAdminSession(cert, jwk);
+        engine?.refreshProfile();
+        onEntitlementsChanged();
+        premiumUI?.renderAll();
+        toast('⚡ Вам выданы права администратора LiteChat! Откройте Настройки → Админ.', { duration: 5000 });
+      } catch { /* invalid or revoked invite */ }
+    })();
   }
+}
+
+let entChangeScheduled = false;
+function onEntitlementsChanged() {
+  if (entChangeScheduled) return;
+  entChangeScheduled = true;
+  queueMicrotask(() => {
+    entChangeScheduled = false;
+    applyTheme();
+    syncLimitHints();
+    premiumUI?.refreshBadges();
+    if (!$('screen-app').classList.contains('hidden')) {
+      renderChatList();
+      if (activeCode) renderChatHeader();
+      if (calls && calls.state.phase !== 'idle') onCallState(calls.state);
+    }
+    if (!$('modal-settings').classList.contains('hidden') && ['appearance', 'profile'].includes(premiumUI?.activeTab)) {
+      premiumUI.renderAll();
+    }
+  });
 }
 
 async function startEngine(registerMode = false) {
   if (calls && calls.state.phase !== 'idle') calls.hangup();
   if (engine) engine.stop();
-  engine = createChatEngine({ store, mqttLib: mqtt, onEvent: onEngineEvent });
-  files = createFileManager({ engine, onEvent: onFileEvent });
+  engine = createChatEngine({
+    store, mqttLib: mqtt, onEvent: onEngineEvent,
+    entitlements, getMyProfileExtras, getLimits: getMyLimits,
+  });
+  files = createFileManager({ engine, onEvent: onFileEvent, getLimits: getMyLimits });
   calls = createCallManager({
     engine,
     getIceServers: () => buildIceServers(store.settings.turn),
+    isPremium: () => !!getMyLimits().hdCalls,
     onState: onCallState,
     onEvent: (type, data) => {
       if (type === 'call-ended') {
@@ -1066,6 +1225,7 @@ async function startEngine(registerMode = false) {
   });
   window.__litechatEngine = engine;
   window.__litechatStore = store;
+  window.__litechatEntitlements = entitlements;
   window.__litechatFiles = files;
   window.__litechatCalls = calls;
   window.__litechatCallDebug = () => ({
@@ -1124,7 +1284,11 @@ async function runLookup(rawInput) {
     }
     box.innerHTML = `<div class="lookup-inner">
       <span class="avatar" style="${avatarStyle(profile.code)}">${escapeHtml(initials(profile.name, profile.code))}</span>
-      <div class="grow"><strong>${escapeHtml(profile.name)}</strong><small>${formatCode(profile.code)}</small></div>
+      <div class="grow">
+        <div class="name-line"><strong>${escapeHtml(profile.name)}</strong>${badgeHtml(entitlements.getEntitlementsSync(profile.code, { licenseToken: profile.prem || '', adminCert: profile.adm || '' }))}</div>
+        <small>${formatCode(profile.code)}</small>
+        ${profile.bio ? `<small class="lookup-bio">${escapeHtml(profile.bio)}</small>` : ''}
+      </div>
       <button type="button" class="btn btn-primary" id="confirm-add-friend">Чат</button>
     </div>`;
     $('confirm-add-friend').addEventListener('click', async () => {
@@ -1142,14 +1306,36 @@ async function runLookup(rawInput) {
 function handleDeepLink() {
   try {
     const raw = location.hash.replace(/^#/, '') || location.search.replace(/^\?/, '');
+    if (!raw) return;
     const params = new URLSearchParams(raw);
     const add = params.get('add');
+    const premKey = params.get('premium') || params.get('key');
+    const adminInvite = params.get('admin') || params.get('invite');
     if (add && normalizeCode(add).length === 8) {
       $('friend-code-input').value = formatCode(add);
       runLookup(add);
-      history.replaceState(null, '', location.pathname);
     }
+    if (premKey && premKey.includes('LCP1-') && store.account) {
+      const token = premKey.slice(premKey.indexOf('LCP1-'));
+      openSettings('premium');
+      $('premium-key-input').value = token;
+      premiumUI?.activateLicenseToken(token);
+    } else if (adminInvite && adminInvite.includes('LCK2-') && store.account) {
+      openSettings('admin');
+      const el = $('admin-invite-input');
+      if (el) el.value = adminInvite.slice(adminInvite.indexOf('LCK2-'));
+    }
+    if (add || premKey || adminInvite) history.replaceState(null, '', location.pathname);
   } catch { /* ignore */ }
+}
+
+function openSettings(tab = 'profile') {
+  renderMe();
+  renderConnection();
+  $('backup-output').classList.add('hidden');
+  $('modal-settings').classList.remove('hidden');
+  premiumUI?.switchTab(typeof tab === 'string' ? tab : 'profile');
+  premiumUI?.renderAll();
 }
 
 function confirmDialog(title, text, okLabel = 'Подтвердить') {
@@ -1422,14 +1608,8 @@ function bindEvents() {
     toast('Чат удалён');
   });
 
-  const openSettings = () => {
-    renderMe();
-    renderConnection();
-    $('backup-output').classList.add('hidden');
-    $('modal-settings').classList.remove('hidden');
-  };
-  $('settings-btn').addEventListener('click', openSettings);
-  $('open-settings-btn').addEventListener('click', openSettings);
+  $('settings-btn').addEventListener('click', () => openSettings('profile'));
+  $('open-settings-btn').addEventListener('click', () => openSettings('profile'));
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => $(btn.dataset.closeModal).classList.add('hidden'));
   });
@@ -1445,12 +1625,14 @@ function bindEvents() {
     toast('Имя обновлено');
   });
   document.querySelectorAll('#theme-seg button').forEach((b) => {
-    b.addEventListener('click', () => { store.updateSettings({ theme: b.dataset.theme }); applyTheme(); });
+    b.addEventListener('click', () => { store.updateSettings({ theme: b.dataset.theme }); applyTheme(); premiumUI?.renderAll(); });
   });
   $('quick-theme').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
-    store.updateSettings({ theme: cur === 'dark' ? 'light' : 'dark' });
+    const darkNow = cur !== 'light';
+    store.updateSettings({ theme: darkNow ? 'light' : 'dark' });
     applyTheme();
+    premiumUI?.renderAll();
   });
   $('sound-toggle').addEventListener('change', (e) => store.updateSettings({ sound: e.target.checked }));
   $('save-turn-btn').addEventListener('click', () => {
@@ -1483,6 +1665,7 @@ function bindEvents() {
     if (!ok) return;
     if (calls?.state.phase !== 'idle') calls.hangup();
     engine?.stop();
+    entitlements.lock();
     store.clearAll();
     $('modal-settings').classList.add('hidden');
     activeCode = null;
@@ -1560,7 +1743,24 @@ store.onChange((type) => {
   }
 });
 
+entitlements.onChange(onEntitlementsChanged);
+premiumUI = createPremiumUI({
+  store,
+  entitlements,
+  getEngine: () => engine,
+  toast,
+  copyText,
+  confirmDialog,
+  openExternal,
+  downloadTextFile,
+  onAppearanceChange: applyTheme,
+  onEntitlementsChanged,
+  openSettings,
+  openChat,
+});
+
 applyTheme();
+syncLimitHints();
 bindEvents();
 updateComposerButtons();
 if (store.account && store.account.jwk && store.account.pub) {

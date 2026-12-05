@@ -205,7 +205,7 @@ export function handleNativeFileMessage(data) {
   }
 }
 
-export function createFileManager({ engine, onEvent = () => {} }) {
+export function createFileManager({ engine, onEvent = () => {}, getLimits = null }) {
   const inflight = new Set(); // `${friendCode}:${fileId}`
 
   function cacheKey(friendCode, att) {
@@ -290,8 +290,12 @@ export function createFileManager({ engine, onEvent = () => {} }) {
         const tempId = `up_${bytesToHex(randomBytes(6))}`;
         try {
           const bytes = new Uint8Array(await file.arrayBuffer());
-          if (bytes.length > MAX_FILE_SIZE) {
-            throw new Error(`«${file.name || 'Файл'}» больше 10 МБ (${formatBytes(bytes.length)})`);
+          const maxBytes = getLimits?.().maxFileSize || MAX_FILE_SIZE;
+          if (bytes.length > maxBytes) {
+            const limitMb = Math.round(maxBytes / (1024 * 1024));
+            throw new Error(maxBytes > MAX_FILE_SIZE
+              ? `«${file.name || 'Файл'}» больше лимита ${limitMb} МБ (${formatBytes(bytes.length)})`
+              : `«${file.name || 'Файл'}» больше ${limitMb} МБ (${formatBytes(bytes.length)}). С 👑 Premium — до 50 МБ`);
           }
           const kind = item.kind || detectFileKind(file, !!item.voice);
           const mime = file.type || item.mime || 'application/octet-stream';

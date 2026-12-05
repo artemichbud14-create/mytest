@@ -18,8 +18,12 @@ export const BROKERS = [
 ];
 
 export const CHUNK_SIZE = 32 * 1024; // 32 KiB raw -> ~60 KiB encrypted wire packet (safe on all public brokers)
-export const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MiB per file
-export const MAX_VOICE_SECONDS = 120;
+export const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MiB per file (free tier)
+export const PREMIUM_FILE_SIZE = 50 * 1024 * 1024; // 50 MiB per file (Premium / admin)
+export const MAX_WIRE_FILE_SIZE = PREMIUM_FILE_SIZE; // receivers accept up to 50 MiB regardless of sender tier
+export const MAX_WIRE_CHUNKS = 2048; // 2048 * 32 KiB = 64 MiB headroom
+export const MAX_VOICE_SECONDS = 120; // 2 min (free tier)
+export const PREMIUM_VOICE_SECONDS = 600; // 10 min (Premium / admin)
 
 export const DEFAULT_ICE_SERVERS = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
@@ -68,7 +72,7 @@ export function cleanAttachment(att) {
   const kinds = ['voice', 'image', 'video', 'audio', 'file'];
   if (!kinds.includes(att.kind)) return null;
   if (typeof att.fileId !== 'string' || !/^[0-9a-f]{12,32}$/.test(att.fileId)) return null;
-  const chunks = Math.max(1, Math.min(1024, Number(att.chunks) || 1));
+  const chunks = Math.max(1, Math.min(MAX_WIRE_CHUNKS, Number(att.chunks) || 1));
   const thumb = typeof att.thumb === 'string' && att.thumb.startsWith('data:image/') && att.thumb.length < 24_000
     ? att.thumb
     : undefined;
@@ -77,7 +81,7 @@ export function cleanAttachment(att) {
     fileId: att.fileId,
     name: sanitizeFilename(att.name, att.kind === 'voice' ? 'Голосовое.webm' : 'file'),
     mime: String(att.mime || 'application/octet-stream').slice(0, 80),
-    size: Math.max(0, Math.min(MAX_FILE_SIZE * 4, Number(att.size) || 0)),
+    size: Math.max(0, Math.min(MAX_WIRE_FILE_SIZE, Number(att.size) || 0)),
     chunks,
     hash: typeof att.hash === 'string' ? att.hash.slice(0, 64) : '',
     dur: Number(att.dur) > 0 ? Math.round(Number(att.dur) * 10) / 10 : undefined,
@@ -252,6 +256,15 @@ async function importPublicKey(pubB64) {
   );
 }
 
+export function cleanBioText(text) {
+  return String(text || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
+/**
+ * Validates that profile.pub matches profile.code (anti-spoofing).
+ * `prem` / `adm` tokens are carried through UNTRUSTED — network.js verifies their
+ * ECDSA signatures against the embedded owner root before showing any badge.
+ */
 export async function verifyProfile(profile, expectedCode) {
   if (!profile || profile.v !== 1 || typeof profile.pub !== 'string') return null;
   let code;
@@ -269,16 +282,27 @@ export async function verifyProfile(profile, expectedCode) {
     name: cleanName(profile.name),
     pub: profile.pub,
     updated: Number(profile.updated) || 0,
+    cap: Math.min(2, Math.max(1, Number(profile.cap) || 1)),
+    bio: cleanBioText(profile.bio),
+    prem: typeof profile.prem === 'string' && profile.prem.startsWith('LCP1-') ? profile.prem.slice(0, 3000) : '',
+    adm: typeof profile.adm === 'string' && profile.adm.startsWith('LCA1-') ? profile.adm.slice(0, 3000) : '',
   };
 }
 
-export function buildProfile(identity) {
+export function buildProfile(identity, extras = {}) {
+  const bio = cleanBioText(extras.bio);
+  const prem = typeof extras.prem === 'string' && extras.prem.startsWith('LCP1-') ? extras.prem.slice(0, 3000) : '';
+  const adm = typeof extras.adm === 'string' && extras.adm.startsWith('LCA1-') ? extras.adm.slice(0, 3000) : '';
   return {
     v: 1,
     code: identity.code,
     name: cleanName(identity.name),
     pub: identity.pub,
     updated: Date.now(),
+    cap: 2,
+    ...(bio ? { bio } : {}),
+    ...(prem ? { prem } : {}),
+    ...(adm ? { adm } : {}),
   };
 }
 

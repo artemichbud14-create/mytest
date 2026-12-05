@@ -276,8 +276,15 @@ public class MainActivity extends Activity {
     }
 
     private void applySystemBars(boolean dark) {
+        applySystemBars(dark, null);
+    }
+
+    private void applySystemBars(boolean dark, @Nullable String bgHex) {
         Window w = getWindow();
-        int bg = Color.parseColor(dark ? "#171A24" : "#FFFFFF");
+        int bg = dark ? Color.parseColor("#171A24") : Color.parseColor("#FFFFFF");
+        if (bgHex != null && bgHex.matches("^#[0-9a-fA-F]{6}$")) {
+            try { bg = Color.parseColor(bgHex); } catch (Exception ignored) { }
+        }
         w.setStatusBarColor(bg);
         w.setNavigationBarColor(bg);
         View decor = w.getDecorView();
@@ -496,6 +503,23 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void setThemeDark(boolean dark) {
             runOnUiThread(() -> applySystemBars(dark));
+        }
+
+        @JavascriptInterface
+        public void setSystemBarColor(String hexColor, boolean dark) {
+            runOnUiThread(() -> applySystemBars(dark, hexColor));
+        }
+
+        @JavascriptInterface
+        public boolean openExternalUrl(String url) {
+            if (url == null) return false;
+            Uri uri = Uri.parse(url.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || !(scheme.equalsIgnoreCase("https") || scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("tg"))) {
+                return false;
+            }
+            runOnUiThread(() -> openExternal(uri));
+            return true;
         }
 
         @JavascriptInterface
