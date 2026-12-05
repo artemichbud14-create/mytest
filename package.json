@@ -1,6 +1,6 @@
 {
   "name": "litechat",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "description": "LiteChat — лёгкий мессенджер с кодами друзей, голосовыми, файлами и звонками (Web, Windows .exe, Android .apk)",
   "type": "module",
