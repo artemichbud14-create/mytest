@@ -373,10 +373,15 @@ namespace LiteChat
                             CreateWebView();
                             await Task.Delay(120);
                         }
-                        var opts = new CoreWebView2EnvironmentOptions("--no-first-run --no-default-browser-check");
+                        string baseArgs = "--no-first-run --no-default-browser-check";
+                        // Session 0 (Windows service / CI runner) has no interactive desktop: Chromium sandbox & GPU
+                        // cannot initialize there. Interactive user desktops always keep the sandbox enabled.
+                        bool nonInteractive = StartupOptions.SmokeTest || !Environment.UserInteractive;
+                        if (nonInteractive) baseArgs += " --no-sandbox --disable-gpu";
+                        var opts = new CoreWebView2EnvironmentOptions(baseArgs);
                         if (forceSoftwareGpu || attempt >= 2)
                         {
-                            opts.AdditionalBrowserArguments = "--no-first-run --no-default-browser-check --disable-gpu";
+                            opts.AdditionalBrowserArguments = baseArgs + " --disable-gpu";
                             forceSoftwareGpu = true;
                         }
                         var env = await CoreWebView2Environment.CreateAsync(null, userData, opts);

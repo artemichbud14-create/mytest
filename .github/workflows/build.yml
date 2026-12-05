@@ -112,21 +112,32 @@ jobs:
       - name: Smoke-launch LiteChat.exe (real WebView2 boot & app load)
         shell: powershell
         run: |
+          trap { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
           $ErrorActionPreference = "Stop"
+          $exePath = (Resolve-Path "out/LiteChat.exe").Path
           $resFile = Join-Path $env:TEMP "litechat-smoke-ci.json"
           if (Test-Path $resFile) { Remove-Item $resFile -Force }
           $env:LITECHAT_SMOKE_RESULT = $resFile
-          $proc = Start-Process -FilePath "out/LiteChat.exe" -ArgumentList "--smoke-test" -PassThru
+          $proc = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
           if (-not $proc.WaitForExit(90000)) {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
+            if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
             throw "LiteChat.exe smoke launch timed out after 90s"
           }
-          Write-Host "Exit code: $($proc.ExitCode)"
-          if (Test-Path $resFile) { Get-Content $resFile | Write-Host }
-          if ($proc.ExitCode -ne 0) { throw "LiteChat.exe failed WebView2 smoke launch (exit $($proc.ExitCode))" }
-          $json = Get-Content $resFile -Raw | ConvertFrom-Json
-          if (-not $json.ok) { throw "Smoke result not ok: $($json.detail)" }
-          Write-Host "WebView2 runtime: $($json.runtime) | detail: $($json.detail)"
+          $proc.WaitForExit()
+          $code = $proc.ExitCode
+          Write-Host "Exit code: $code"
+          $raw = if (Test-Path $resFile) { Get-Content $resFile -Raw } else { "<no result file>" }
+          Write-Host "Smoke JSON: $raw"
+          if ($code -ne 0) {
+            $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
+            if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
+            throw "LiteChat.exe smoke launch failed (exit $code): $raw"
+          }
+          $json = $raw | ConvertFrom-Json
+          if (-not $json.ok) { throw "Smoke result not ok: $raw" }
+          Write-Host "::notice::LiteChat.exe booted in WebView2 OK: runtime=$($json.runtime), detail=$($json.detail)"
       - uses: actions/upload-artifact@v6
         with:
           name: LiteChat-Windows-exe
