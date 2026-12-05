@@ -131,8 +131,9 @@ jobs:
               }
             }
             if (Test-Path $logFile) {
-              $tail = ((Get-Content $logFile -Tail 40) -join " | ") -replace "%", "%25"
-              if ($tail.Length -gt 3000) { $tail = $tail.Substring($tail.Length - 3000) }
+              $lines = Get-Content $logFile | Where-Object { $_ -match '\[guard\]|attempt=1 |attempt=0 |0x800' }
+              $tail = (($lines | Select-Object -Last 25) -join " || ") -replace "%", "%25"
+              if ($tail.Length -gt 3500) { $tail = $tail.Substring($tail.Length - 3500) }
               Write-Host "::error::startup-error.log: $tail"
             }
             exit 1

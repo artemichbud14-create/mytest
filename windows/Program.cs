@@ -364,9 +364,37 @@ namespace LiteChat
             return parts.Count == 0 ? procs.Count + " дочерних процессов" : string.Join("; ", parts.ToArray());
         }
 
+        public static void GuardLog(string message)
+        {
+            if (!StartupOptions.SmokeTest && !StartupOptions.Debug) return;
+            try
+            {
+                Directory.CreateDirectory(AppPaths.Root);
+                File.AppendAllText(
+                    Path.Combine(AppPaths.Root, "startup-error.log"),
+                    $"[{DateTime.Now:HH:mm:ss.fff}] [guard] {message}\r\n",
+                    Encoding.UTF8);
+            }
+            catch { }
+        }
+
         public static bool EnsureSingleInstance()
         {
             int myPid = Process.GetCurrentProcess().Id;
+            GuardLog("startup pid=" + myPid + " udf=" + AppPaths.EffectiveUserDataDir + " holders=" + DescribeHolders());
+            if (StartupOptions.SmokeTest)
+            {
+                try
+                {
+                    using (var s = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedgewebview2.exe'"))
+                    using (var rs = s.Get())
+                    {
+                        foreach (ManagementObject mo in rs)
+                            GuardLog("wv2 pid=" + mo["ProcessId"] + " ppid=" + mo["ParentProcessId"] + " cmd=" + (mo["CommandLine"] as string ?? "<null>"));
+                    }
+                }
+                catch (Exception ex) { GuardLog("wmi dump error: " + ex.Message); }
+            }
             var hostPids = new HashSet<int>();
             foreach (var w in QueryOurWebView2())
             {
@@ -428,50 +456,81 @@ namespace LiteChat
                 }
                 catch { }
             }
+            GuardLog("terminating hostPids=" + string.Join(",", hostPids.ToArray()));
             StopOurWebView2Processes(force: true);
             ClearStaleLocks();
+            GuardLog("after cleanup holders=" + DescribeHolders());
             return true;
         }
 
-        /// <summary>Terminates WebView2 browser roots on our UDF and waits for full exit before reusing the folder.</summary>
+        private static Dictionary<int, int> SnapshotProcessParents()
+        {
+            var map = new Dictionary<int, int>();
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId FROM Win32_Process"))
+                using (var rs = s.Get())
+                {
+                    foreach (ManagementObject mo in rs)
+                    {
+                        if (mo["ProcessId"] == null) continue;
+                        map[Convert.ToInt32(mo["ProcessId"])] = mo["ParentProcessId"] == null ? 0 : Convert.ToInt32(mo["ParentProcessId"]);
+                    }
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        /// <summary>
+        /// Terminates WebView2 browser roots on our UDF plus their entire descendant tree (renderers, GPU,
+        /// utility, crashpad-handler) and waits until Windows has torn all of them down before reusing the folder.
+        /// </summary>
         public static void StopOurWebView2Processes(bool force = false)
         {
             int myPid = Process.GetCurrentProcess().Id;
             var procs = QueryOurWebView2();
-            var alivePids = new HashSet<int>();
-            if (!force && procs.Any(w => w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid))
+            if (procs.Count == 0) return;
+            var tree = SnapshotProcessParents();
+            if (!force && procs.Any(w => w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid && tree.ContainsKey(w.ParentPid)))
+                return; // another live host still owns this UDF
+
+            var toKill = new HashSet<int>();
+            foreach (var w in procs) toKill.Add(w.Pid);
+            // Expand to all descendants of our browser roots.
+            bool added = true;
+            while (added)
             {
-                try
+                added = false;
+                foreach (var kv in tree)
                 {
-                    using (var s = new ManagementObjectSearcher("SELECT ProcessId FROM Win32_Process"))
-                    using (var rs = s.Get())
+                    if (kv.Key != myPid && toKill.Contains(kv.Value) && !toKill.Contains(kv.Key))
                     {
-                        foreach (ManagementObject mo in rs)
-                            if (mo["ProcessId"] != null) alivePids.Add(Convert.ToInt32(mo["ProcessId"]));
+                        toKill.Add(kv.Key);
+                        added = true;
                     }
                 }
-                catch { }
-                if (procs.Any(w => w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid && alivePids.Contains(w.ParentPid)))
-                    return; // another live host still owns this UDF
             }
-            var waiters = new List<Process>();
-            // Kill browser roots first (Chromium shuts down children itself), then any remaining children.
+            GuardLog("killing wv2 tree pids=" + string.Join(",", toKill.ToArray()));
+            // Kill browser roots first so Chromium does not respawn children, then descendants.
             foreach (var w in procs)
             {
                 if (!w.IsBrowserRoot) continue;
-                try
-                {
-                    var pr = Process.GetProcessById(w.Pid);
-                    if (!pr.HasExited) { pr.Kill(); waiters.Add(pr); }
-                }
-                catch { }
-            }
-            foreach (var pr in waiters) { try { pr.WaitForExit(2500); } catch { } }
-            foreach (var w in QueryOurWebView2())
-            {
                 try { Process.GetProcessById(w.Pid).Kill(); } catch { }
             }
-            System.Threading.Thread.Sleep(120);
+            System.Threading.Thread.Sleep(150);
+            foreach (int pid in toKill)
+            {
+                try { Process.GetProcessById(pid).Kill(); } catch { }
+            }
+            var deadline = DateTime.UtcNow.AddSeconds(6);
+            while (DateTime.UtcNow < deadline)
+            {
+                var left = SnapshotProcessParents();
+                if (!toKill.Any(p => left.ContainsKey(p))) break;
+                System.Threading.Thread.Sleep(100);
+            }
+            System.Threading.Thread.Sleep(150);
         }
 
         /// <summary>Removes crash lock markers only — never touches Local Storage / IndexedDB / account.</summary>
