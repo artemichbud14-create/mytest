@@ -32,7 +32,7 @@ export function createStore(storage) {
     contacts: {},
     messages: {},
     readMarkers: {},
-    settings: { theme: 'system', sound: true, turn: { url: '', username: '', credential: '' } },
+    settings: { theme: 'system', accent: '', bio: '', sound: true, turn: { url: '', username: '', credential: '' }, premiumLicense: '', lastOrder: '' },
   };
 
   try {
@@ -85,7 +85,7 @@ export function createStore(storage) {
     if (!msg || typeof msg.id !== 'string') return null;
     const att = cleanAttachment(msg.att);
     const callLog = cleanCallLog(msg.callLog);
-    const text = String(msg.text || '').slice(0, 4000);
+    const text = String(msg.text || '').slice(0, 8000); // Premium allows up to 8000 chars
     if (!text.trim() && !att && !callLog) return null;
     return {
       id: msg.id.slice(0, 40),
@@ -141,8 +141,13 @@ export function createStore(storage) {
         addedAt: prev?.addedAt || Date.now(),
         lastSeenTs: Math.max(prev?.lastSeenTs || 0, contact.lastSeenTs || 0),
         unread: prev?.unread || 0,
+        bio: contact.bio !== undefined ? String(contact.bio || '').slice(0, 140) : (prev?.bio || ''),
+        cap: Math.min(2, Math.max(1, Number(contact.cap ?? prev?.cap ?? 1))),
+        prem: contact.prem !== undefined ? String(contact.prem || '').slice(0, 3000) : (prev?.prem || ''),
+        adm: contact.adm !== undefined ? String(contact.adm || '').slice(0, 3000) : (prev?.adm || ''),
       };
-      const changed = !prev || prev.name !== next.name || prev.pub !== next.pub || prev.lastSeenTs !== next.lastSeenTs;
+      const changed = !prev || prev.name !== next.name || prev.pub !== next.pub || prev.lastSeenTs !== next.lastSeenTs
+        || prev.bio !== next.bio || prev.cap !== next.cap || prev.prem !== next.prem || prev.adm !== next.adm;
       state.contacts[contact.code] = next;
       if (changed) {
         save();

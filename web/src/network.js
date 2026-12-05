@@ -21,6 +21,7 @@ import {
   verifyProfile,
 } from './core.js';
 import { getBlob } from './idb.js';
+import { ADMIN_TOPIC, decodeToken } from './premium.js';
 
 const PRESENCE_TTL = 95_000;
 const HEARTBEAT_MS = 40_000;
@@ -30,7 +31,7 @@ const INVITE_TTL_MS = 6 * 60 * 60 * 1000;
  * Multi-broker MQTT chat engine: profiles, presence, encrypted DMs, synced history,
  * chunked encrypted file transfer and WebRTC call signaling.
  */
-export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = () => {} }) {
+export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = () => {}, entitlements = null, getMyProfileExtras = () => ({}), getLimits = null }) {
   if (!mqttLib) throw new Error('mqtt library is required');
 
   let identity = null;
@@ -128,7 +129,7 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
 
   function publishMyProfile() {
     if (!identity) return;
-    publish(`${PROTOCOL_NS}/profile/${identity.code}`, buildProfile(identity), { retain: true, qos: 1 });
+    publish(`${PROTOCOL_NS}/profile/${identity.code}`, buildProfile(identity, getMyProfileExtras()), { retain: true, qos: 1 });
   }
 
   function getPair(friendCode) {
@@ -220,6 +221,7 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
     try { parsed = JSON.parse(rawPayload); } catch { return; }
     const verified = await verifyProfile(parsed, codeRaw);
     if (!verified) return;
+    if (entitlements) await entitlements.primeProfileBadges(verified);
     const existed = !!store.contacts[verified.code];
     const prevPub = store.contacts[verified.code]?.pub;
     if (existed) {
@@ -296,6 +298,27 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
     } else if (data.k === 'freq') {
       if (data.from !== friendCode || typeof data.fileId !== 'string') return;
       retransmitRequestedFile(friendCode, data.fileId);
+    } else if (data.k === 'admin-grant') {
+      if (data.from !== friendCode || data.to !== identity.code || typeof data.invite !== 'string') return;
+      try {
+        // Only accept if the cert targets me and was issued by ROOT or by this sender's admin chain.
+        const raw = data.invite;
+        const idx = raw.indexOf('LCK2-');
+        if (idx < 0) return;
+        const parsed = JSON.parse(new TextDecoder().decode(b64UrlToBytes(raw.slice(idx + 5).replace(/[^A-Za-z0-9_-]/g, ''))));
+        const certPayload = decodeToken(parsed.cert, 'LCA1').payload;
+        if (normalizeCode(certPayload.sub) !== identity.code) return;
+        if (certPayload.iss !== 'ROOT' && certPayload.iss !== friendCode) return;
+        emit('admin-grant', { friendCode, invite: data.invite });
+      } catch { /* ignore malformed grant */ }
+    } else if (data.k === 'premium-grant') {
+      if (data.from !== friendCode || data.to !== identity.code || typeof data.token !== 'string') return;
+      try {
+        const p = decodeToken(data.token, 'LCP1').payload;
+        if (normalizeCode(p.sub) !== identity.code) return;
+        if (p.iss !== 'ROOT' && p.iss !== friendCode && p.iss !== 'PAYMENTS') return;
+        emit('premium-grant', { friendCode, token: data.token });
+      } catch { /* ignore malformed grant */ }
     }
   }
 
@@ -384,6 +407,15 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
   function onMqttMessage(topic, payload) {
     const raw = payload.toString('utf8');
     if (!raw || !identity) return;
+    if (topic === ADMIN_TOPIC) {
+      Promise.resolve(entitlements?.applyDirectoryEnvelope(raw)).then((changed) => {
+        if (changed) {
+          publishMyProfile();
+          emit('directory', entitlements.directory);
+        }
+      }).catch(() => {});
+      return;
+    }
     const parts = topic.split('/');
     if (parts[0] !== PROTOCOL_NS) return;
     const kind = parts[1];
@@ -413,6 +445,7 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
     if (!identity) return;
     const i = index;
     subscribed.forEach((key) => { if (key.startsWith(`${i}|`)) subscribed.delete(key); });
+    subscribe(ADMIN_TOPIC, 1);
     subscribe(`${PROTOCOL_NS}/whois/${identity.code}`, 1);
     subscribe(`${PROTOCOL_NS}/inbox/${identity.code}/+`, 1);
     subscribe(`${PROTOCOL_NS}/presence/${identity.code}`, 1);
@@ -520,6 +553,39 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
       for (const code of Object.keys(store.contacts)) sendInvite(code, true);
     },
 
+    refreshProfile() {
+      publishMyProfile();
+    },
+
+    publishDirectory(directoryJson) {
+      if (!identity || typeof directoryJson !== 'string') return false;
+      return publish(ADMIN_TOPIC, directoryJson, { retain: true, qos: 1 });
+    },
+
+    async sendAdminInvite(friendCode, invite) {
+      if (!identity) return false;
+      const code = normalizeCode(friendCode);
+      if (!store.contacts[code]?.pub) return false;
+      const pair = await getPair(code);
+      if (!pair) return false;
+      const wire = await encryptWithKey(pair.aesKey, {
+        k: 'admin-grant', from: identity.code, to: code, ts: Date.now(), invite: String(invite),
+      });
+      return publish(pair.topics.dm, wire, { qos: 1 });
+    },
+
+    async sendPremiumGrant(friendCode, token) {
+      if (!identity) return false;
+      const code = normalizeCode(friendCode);
+      if (!store.contacts[code]?.pub) return false;
+      const pair = await getPair(code);
+      if (!pair) return false;
+      const wire = await encryptWithKey(pair.aesKey, {
+        k: 'premium-grant', from: identity.code, to: code, ts: Date.now(), token: String(token),
+      });
+      return publish(pair.topics.dm, wire, { qos: 1 });
+    },
+
     async lookupCode(input, timeoutMs = 7000) {
       const code = normalizeCode(input);
       if (code.length !== 8) throw new Error('Код должен состоять из 8 символов (например A3F9-K2M7)');
@@ -551,6 +617,7 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
     async addContact(profile) {
       const verified = await verifyProfile(profile, profile.code);
       if (!verified) throw new Error('Недействительный профиль пользователя');
+      if (entitlements) await entitlements.primeProfileBadges(verified);
       store.upsertContact(verified);
       await onContactAdded(verified.code, { invite: true });
       return verified;
@@ -562,7 +629,8 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
       const att = cleanAttachment(extra.att);
       const callLog = cleanCallLog(extra.callLog);
       if (!body.trim() && !att && !callLog) return null;
-      if (body.length > 4000) throw new Error('Сообщение слишком длинное (максимум 4000 символов)');
+      const maxChars = getLimits?.()?.messageMaxChars || 4000;
+      if (body.length > maxChars) throw new Error(`Сообщение слишком длинное (максимум ${maxChars} символов)`);
       const code = normalizeCode(friendCode);
       if (!store.contacts[code]) throw new Error('Сначала добавьте друга');
       const msg = {
@@ -588,7 +656,13 @@ export function createChatEngine({ store, mqttLib, brokers = BROKERS, onEvent = 
       if (!identity) throw new Error('Нет аккаунта');
       const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
       if (!buf.length) throw new Error('Файл пустой');
-      if (buf.length > MAX_FILE_SIZE) throw new Error('Максимальный размер файла — 10 МБ');
+      const maxBytes = getLimits?.().maxFileSize || MAX_FILE_SIZE;
+      if (buf.length > maxBytes) {
+        const mb = Math.round(maxBytes / (1024 * 1024));
+        throw new Error(maxBytes > MAX_FILE_SIZE
+          ? `Максимальный размер файла с Premium — ${mb} МБ`
+          : `Максимальный размер файла — ${mb} МБ. С LiteChat Premium — до 50 МБ`);
+      }
       const code = normalizeCode(friendCode);
       if (!store.contacts[code]) throw new Error('Сначала добавьте друга');
       const pair = await getPair(code);

@@ -123,6 +123,19 @@ try {
   await page.waitForSelector('#call-overlay.hidden');
   await page.click('#quick-theme');
 
+  // v1.1.4: Settings — Premium purchase & Admin login
+  await page.click('#settings-btn');
+  await page.waitForSelector('#modal-settings:not(.hidden)');
+  await page.click('[data-stab="premium"]');
+  await page.waitForSelector('#premium-buy-section [data-pay="stars"]');
+  await page.waitForTimeout(120);
+  await page.screenshot({ path: path.join(SHOTS, '09-settings-premium.png') });
+  await page.click('[data-stab="admin"]');
+  await page.waitForSelector('#owner-login-form');
+  await page.waitForTimeout(100);
+  await page.screenshot({ path: path.join(SHOTS, '10-settings-admin.png') });
+  await page.click('[data-close-modal="modal-settings"]');
+
   // Mobile
   const mctx = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -140,6 +153,16 @@ try {
   await mpage.click('.chat-item[data-code="' + maria.code + '"]');
   await mpage.waitForTimeout(200);
   await mpage.screenshot({ path: path.join(SHOTS, '07-mobile-chat.png') });
+
+  await mpage.evaluate(() => window.litechatHandleBack());
+  await mpage.waitForTimeout(100);
+  await mpage.click('#sidebar-premium-btn');
+  await mpage.waitForSelector('#modal-settings:not(.hidden)');
+  await mpage.waitForSelector('#premium-buy-section [data-pay="stars"]');
+  await mpage.waitForTimeout(120);
+  const mbox = await mpage.locator('.modal-settings-wide').boundingBox();
+  if (!mbox || mbox.width > 390 || mbox.height > 844) throw new Error('Settings modal overflows mobile viewport: ' + JSON.stringify(mbox));
+  await mpage.screenshot({ path: path.join(SHOTS, '11-mobile-premium.png') });
 
   if (errors.length) throw new Error('Page errors: ' + errors.map((e) => e.message).join('\n'));
   console.log('✅ UI screenshots captured with zero JS page errors.');

@@ -27,6 +27,7 @@
       <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
       <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+      <symbol id="i-crown" viewBox="0 0 24 24"><path d="M2.5 7.5 6 18h12l3.5-10.5-5.5 3.8L12 4l-4 7.3-5.5-3.8Z"/><path d="M6 21h12"/></symbol>
       <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
       <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
       <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></symbol>
@@ -98,7 +99,7 @@
         <button type="button" class="me-info" id="open-settings-btn" title="Настройки профиля">
           <span class="avatar" id="me-avatar">Я</span>
           <span class="me-text">
-            <strong id="me-name">Профиль</strong>
+            <span class="name-line"><strong id="me-name">Профиль</strong><span id="me-badges" class="badge-slot"></span></span>
             <span class="conn-line"><i id="conn-dot" class="dot dot-warn"></i><span id="conn-label">Подключение…</span></span>
           </span>
         </button>
@@ -117,6 +118,12 @@
         </div>
         <button type="button" class="my-code-value" id="my-code-value" title="Нажмите, чтобы скопировать">----­----</button>
       </div>
+
+      <button type="button" class="premium-banner" id="sidebar-premium-btn">
+        <span class="premium-banner-ico"><svg class="ico"><use href="#i-crown"/></svg></span>
+        <span class="premium-banner-text"><strong id="sidebar-premium-title">LiteChat Premium</strong><small id="sidebar-premium-sub">Файлы 50 МБ · темы · HD</small></span>
+        <span class="premium-banner-arrow">→</span>
+      </button>
 
       <form id="add-friend-form" class="add-friend">
         <div class="input-with-icon">
@@ -137,7 +144,7 @@
 
       <footer class="sidebar-foot">
         <button type="button" class="icon-btn sm" id="quick-theme" title="Сменить тему" aria-label="Сменить тему"><svg class="ico"><use href="#i-moon"/></svg></button>
-        <span>LiteChat 1.1.3</span>
+        <span>LiteChat 1.1.4</span>
       </footer>
     </aside>
 
@@ -156,7 +163,7 @@
             <span class="avatar" id="peer-avatar">ДР<i class="presence-ring hidden" id="peer-online-ring"></i></span>
           </div>
           <div class="peer-info" id="peer-info" title="Нажмите, чтобы скопировать код друга">
-            <strong id="peer-name">Друг</strong>
+            <span class="name-line"><strong id="peer-name">Друг</strong><span id="peer-badges" class="badge-slot"></span></span>
             <span id="peer-status" class="peer-status">не в сети</span>
           </div>
           <div class="chat-actions">
@@ -214,6 +221,7 @@
       <div class="call-peer">
         <span class="avatar call-avatar" id="call-avatar">ДР</span>
         <h2 id="call-peer-name">Друг</h2>
+        <div id="call-peer-badges" class="badge-slot call-badge-slot"></div>
         <p id="call-status">Вызов…</p>
       </div>
     </div>
@@ -275,54 +283,136 @@
 
   <!-- SETTINGS MODAL -->
   <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-    <div class="modal">
+    <div class="modal modal-settings-wide">
       <header class="modal-head">
         <h3 id="settings-title">Настройки</h3>
         <button type="button" class="icon-btn" data-close-modal="modal-settings" aria-label="Закрыть"><svg class="ico"><use href="#i-close"/></svg></button>
       </header>
-      <div class="modal-body stack-lg">
-        <form id="rename-form" class="stack">
-          <label for="settings-name">Ваше имя</label>
-          <div class="inline-row">
-            <input id="settings-name" type="text" maxlength="32" required />
-            <button type="submit" class="btn btn-primary">Сохранить</button>
+      <nav class="settings-tabs" id="settings-tabs" aria-label="Разделы настроек">
+        <button type="button" class="stab active" data-stab="profile">Профиль</button>
+        <button type="button" class="stab" data-stab="appearance">Вид</button>
+        <button type="button" class="stab stab-premium" data-stab="premium"><svg class="ico"><use href="#i-crown"/></svg> Premium</button>
+        <button type="button" class="stab" data-stab="security">Безопасность</button>
+        <button type="button" class="stab" data-stab="network">Подключение</button>
+        <button type="button" class="stab stab-admin" data-stab="admin"><svg class="ico"><use href="#i-shield"/></svg> Админ<span id="admin-tab-dot" class="admin-dot hidden"></span></button>
+      </nav>
+      <div class="modal-body stack-lg settings-body">
+        <!-- PROFILE -->
+        <section class="settings-pane" data-spane="profile">
+          <form id="rename-form" class="stack">
+            <label for="settings-name">Ваше имя</label>
+            <div class="inline-row">
+              <input id="settings-name" type="text" maxlength="32" required />
+              <button type="submit" class="btn btn-primary">Сохранить</button>
+            </div>
+          </form>
+          <div class="my-settings-code">
+            <span class="hint">Ваш код друга</span>
+            <strong id="settings-my-code" class="mono-code">----­----</strong>
+            <div id="settings-my-badges" class="badge-slot"></div>
           </div>
-        </form>
-
-        <div class="divider"></div>
-
-        <div class="stack">
-          <label>Внешний вид</label>
-          <div class="seg-control" id="theme-seg">
-            <button type="button" data-theme="light">Светлая</button>
-            <button type="button" data-theme="dark">Тёмная</button>
-            <button type="button" data-theme="system">Авто</button>
+          <div class="divider"></div>
+          <div class="stack">
+            <label for="settings-bio">О себе (статус в профиле) <span class="role-badge badge-premium">👑 Premium</span></label>
+            <textarea id="settings-bio" rows="2" maxlength="140" placeholder="Например: на связи вечером 🙌"></textarea>
+            <div class="inline-between">
+              <small class="hint" id="bio-lock-note">До 140 символов — видят друзья в вашем профиле.</small>
+              <small class="hint" id="bio-counter">0 / 140</small>
+            </div>
+            <div class="row-buttons">
+              <button type="button" class="btn btn-secondary" id="save-bio-btn">Сохранить статус</button>
+            </div>
           </div>
+        </section>
+
+        <!-- APPEARANCE -->
+        <section class="settings-pane hidden" data-spane="appearance">
+          <div class="stack">
+            <label>Базовая тема</label>
+            <div class="seg-control" id="theme-seg">
+              <button type="button" data-theme="light">Светлая</button>
+              <button type="button" data-theme="dark">Тёмная</button>
+              <button type="button" data-theme="system">Авто</button>
+            </div>
+          </div>
+          <div class="divider"></div>
+          <div class="stack">
+            <label>Эксклюзивные темы <span class="role-badge badge-premium">👑 Premium</span></label>
+            <div class="premium-theme-grid" id="premium-theme-grid"></div>
+          </div>
+          <div class="divider"></div>
+          <div class="stack">
+            <label>Цвет акцента <span class="role-badge badge-premium">👑 Premium</span></label>
+            <div class="accent-swatches" id="accent-swatches"></div>
+            <div class="inline-row">
+              <input type="color" id="accent-custom" value="#6366f1" title="Свой цвет акцента" />
+              <span class="hint">Свой цвет кнопок и выделения</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="accent-reset-btn">Сбросить</button>
+            </div>
+          </div>
+          <div class="divider"></div>
           <label class="switch-row">
             <span>Звук входящих сообщений</span>
             <input type="checkbox" id="sound-toggle" />
           </label>
-        </div>
+        </section>
 
-        <div class="divider"></div>
-
-        <div class="stack">
-          <label>Резервная копия аккаунта</label>
-          <p class="hint">Сохраните ключ, чтобы перенести аккаунт на другое устройство с тем же кодом друга. Никому его не показывайте.</p>
-          <div class="row-buttons wrap">
-            <button type="button" class="btn btn-secondary" id="reveal-backup-btn">Показать ключ</button>
-            <button type="button" class="btn btn-secondary" id="copy-backup-btn"><svg class="ico"><use href="#i-copy"/></svg> Копировать</button>
-            <button type="button" class="btn btn-secondary" id="download-backup-btn">Скачать .txt</button>
+        <!-- PREMIUM -->
+        <section class="settings-pane hidden" data-spane="premium">
+          <div id="premium-status-card"></div>
+          <div id="premium-buy-section"></div>
+          <div class="divider"></div>
+          <div class="stack">
+            <label for="premium-key-input">Активировать ключ Premium</label>
+            <p class="hint">Вставьте ключ <code>LCP1-…</code>, полученный после оплаты или от администратора. Проверка подписи работает даже без интернета.</p>
+            <textarea id="premium-key-input" class="mono-area" rows="2" placeholder="LCP1-…" spellcheck="false"></textarea>
+            <div class="row-buttons wrap">
+              <button type="button" class="btn btn-primary" id="activate-premium-btn">Активировать ключ</button>
+              <button type="button" class="btn btn-secondary" id="paste-clipboard-premium-btn">Вставить из буфера</button>
+            </div>
+            <p class="form-error hidden" id="premium-key-error"></p>
           </div>
-          <textarea id="backup-output" class="mono-area hidden" rows="3" readonly></textarea>
-        </div>
+          <div class="divider"></div>
+          <div class="stack">
+            <label for="premium-order-input">Проверить оплату автоматически</label>
+            <p class="hint">Если вы уже оплатили — подтянем подписку по вашему коду друга (необязательно указывать № заказа).</p>
+            <div class="inline-row">
+              <input id="premium-order-input" type="text" placeholder="№ заказа (необязательно): LC-month-… / cs_…" autocapitalize="off" spellcheck="false" />
+              <button type="button" class="btn btn-secondary" id="claim-premium-btn">Проверить оплату</button>
+            </div>
+          </div>
+        </section>
 
-        <div class="divider"></div>
+        <!-- SECURITY -->
+        <section class="settings-pane hidden" data-spane="security">
+          <div class="stack">
+            <label>Резервная копия аккаунта</label>
+            <p class="hint">Сохраните ключ, чтобы перенести аккаунт на другое устройство с тем же кодом друга. Никому его не показывайте.</p>
+            <div class="row-buttons wrap">
+              <button type="button" class="btn btn-secondary" id="reveal-backup-btn">Показать ключ</button>
+              <button type="button" class="btn btn-secondary" id="copy-backup-btn"><svg class="ico"><use href="#i-copy"/></svg> Копировать</button>
+              <button type="button" class="btn btn-secondary" id="download-backup-btn">Скачать .txt</button>
+            </div>
+            <textarea id="backup-output" class="mono-area hidden" rows="3" readonly></textarea>
+          </div>
+          <div class="divider"></div>
+          <div class="stack">
+            <label>Подписка на этом устройстве</label>
+            <p class="hint">Ключ Premium привязан к вашему коду друга и автоматически переносится вместе с ключом аккаунта (введите его повторно на новом устройстве).</p>
+            <button type="button" class="btn btn-secondary" id="copy-my-premium-key-btn">Копировать мой ключ Premium</button>
+          </div>
+          <div class="divider"></div>
+          <button type="button" class="btn btn-danger" id="logout-btn">Выйти и удалить аккаунт с устройства</button>
+        </section>
 
-        <details class="server-details">
-          <summary>Подключение к серверам и звонкам</summary>
-          <ul id="broker-list" class="broker-list"></ul>
-          <div class="stack" style="margin-top:12px">
+        <!-- NETWORK -->
+        <section class="settings-pane hidden" data-spane="network">
+          <div class="stack">
+            <label>Подключение к серверам</label>
+            <ul id="broker-list" class="broker-list"></ul>
+          </div>
+          <div class="divider"></div>
+          <div class="stack">
             <label for="turn-url">Свой TURN-сервер (необязательно)</label>
             <p class="hint">Звонки идут напрямую P2P через STUN. Если в вашей сети строгий NAT, укажите TURN (например <code>turns:host:443?transport=tcp</code>).</p>
             <input type="text" id="turn-url" placeholder="turns:host:443?transport=tcp" autocapitalize="off" spellcheck="false" />
@@ -330,11 +420,16 @@
               <input type="text" id="turn-user" placeholder="Логин TURN" autocomplete="off" />
               <input type="text" id="turn-pass" placeholder="Пароль TURN" autocomplete="off" />
             </div>
-            <button type="button" class="btn btn-secondary" id="save-turn-btn">Сохранить TURN</button>
+            <div class="row-buttons">
+              <button type="button" class="btn btn-secondary" id="save-turn-btn">Сохранить TURN</button>
+            </div>
           </div>
-        </details>
+        </section>
 
-        <button type="button" class="btn btn-danger" id="logout-btn">Выйти и удалить аккаунт с устройства</button>
+        <!-- ADMIN -->
+        <section class="settings-pane hidden" data-spane="admin">
+          <div id="admin-panel-root" class="stack-lg"></div>
+        </section>
       </div>
     </div>
   </div>

@@ -70,12 +70,70 @@ assert.equal(codeInput.value, 'A3F9-K2M7');
 // 5. Settings modal + theme switch + rename
 document.getElementById('settings-btn').click();
 assert.ok(!document.getElementById('modal-settings').classList.contains('hidden'));
+assert.ok(!document.querySelector('[data-spane="profile"]').classList.contains('hidden'), 'Profile tab active by default');
+
+// 5a. Free-tier paywall: bio save -> redirected to Premium tab, bio unchanged
+document.getElementById('settings-bio').value = 'Тестовый статус';
+document.getElementById('save-bio-btn').click();
+assert.ok(!document.querySelector('[data-spane="premium"]').classList.contains('hidden'), 'Bio save without Premium opens Premium tab');
+assert.equal(window.__litechatStore.settings.bio, '');
+
+// 5b. Premium tab: 3 plans, 7 payment rails, invalid key error
+assert.equal(document.querySelectorAll('#premium-buy-section .plan-card').length, 3);
+assert.equal(document.querySelectorAll('#premium-buy-section [data-pay]').length, 7);
+document.querySelector('#premium-buy-section [data-plan="month"]').click();
+assert.ok(document.querySelector('#premium-buy-section [data-plan="month"]').classList.contains('active'));
+document.querySelector('#premium-buy-section [data-pay="monobank"]').click();
+await sleep(30);
+document.getElementById('premium-key-input').value = 'LCP1-forged.invalid.sig';
+document.getElementById('activate-premium-btn').click();
+await waitFor(() => !document.getElementById('premium-key-error').classList.contains('hidden'));
+assert.equal(window.__litechatStore.settings.premiumLicense, '');
+
+// 5c. Appearance tab: premium theme locked for free user
+document.querySelector('[data-stab="appearance"]').click();
+assert.ok(!document.querySelector('[data-spane="appearance"]').classList.contains('hidden'));
 document.querySelector('#theme-seg button[data-theme="dark"]').click();
 assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
 document.getElementById('settings-name').value = 'Артём Нью';
 document.getElementById('rename-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
 await sleep(50);
 assert.equal(document.getElementById('me-name').textContent, 'Артём Нью');
+document.querySelector('[data-stab="appearance"]').click();
+document.querySelector('[data-ptheme="amoled"]').click();
+assert.ok(!document.querySelector('[data-spane="premium"]').classList.contains('hidden'), 'Locked premium theme redirects to Premium tab');
+assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+assert.equal(window.__litechatStore.settings.theme, 'dark');
+
+// 5d. Admin tab: owner login form for m0d, wrong password rejected
+document.querySelector('[data-stab="admin"]').click();
+assert.ok(document.getElementById('owner-login-form').textContent.includes('m0d'));
+assert.equal(window.__litechatEntitlements.directory.admins.PAYMENTS.role, 'issuer');
+document.getElementById('owner-pass-input').value = 'wrong-password';
+document.getElementById('owner-login-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await waitFor(() => !document.getElementById('owner-login-error').classList.contains('hidden'), 6000);
+assert.equal(window.__litechatEntitlements.isOwnerUnlocked, false);
+
+if (process.env.LC_OWNER_PASSWORD) {
+  document.getElementById('owner-pass-input').value = process.env.LC_OWNER_PASSWORD;
+  document.getElementById('owner-login-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  await waitFor(() => window.__litechatEntitlements.isOwnerUnlocked, 6000);
+  await waitFor(() => document.getElementById('grant-premium-form'), 4000);
+  const myCode = window.__litechatStore.account.code;
+  assert.equal(window.__litechatEntitlements.directory.owners[myCode].nick, 'm0d');
+  assert.ok(document.getElementById('me-badges').querySelector('.badge-owner'), 'Owner badge rendered in sidebar');
+  document.querySelector('[data-stab="appearance"]').click();
+  document.querySelector('[data-ptheme="amoled"]').click();
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'amoled');
+  document.querySelector('[data-accent="#10b981"]').click();
+  assert.equal(window.__litechatStore.settings.accent, '#10b981');
+  document.querySelector('[data-stab="admin"]').click();
+  document.getElementById('admin-lock-btn').click();
+  assert.equal(window.__litechatEntitlements.isOwnerUnlocked, false);
+  assert.ok(document.getElementById('me-badges').querySelector('.badge-owner'), 'Owner badge persists from signed directory after lock');
+}
+
+document.querySelector('[data-stab="network"]').click();
 assert.equal(document.getElementById('turn-url').value, '');
 document.getElementById('turn-url').value = 'turn:example.org:3478';
 document.getElementById('turn-user').value = 'user1';

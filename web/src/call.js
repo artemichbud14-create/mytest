@@ -56,7 +56,7 @@ function createRinger() {
   };
 }
 
-export function createCallManager({ engine, getIceServers, onState = () => {}, onEvent = () => {} }) {
+export function createCallManager({ engine, getIceServers, onState = () => {}, onEvent = () => {}, isPremium = () => false }) {
   const ringer = createRinger();
   let pc = null;
   let polite = false;
@@ -109,6 +109,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       muted: false,
       camOff: false,
       sharing: false,
+      hdSharing: false,
       remoteSharing: false,
       remoteCamOn: null, // null = unknown (legacy peer), true/false = explicit signal
       hasRemoteVideo: false,
@@ -159,6 +160,16 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
     }
   }
 
+  function cameraConstraints() {
+    const hd = !!isPremium?.();
+    return {
+      width: { ideal: hd ? 1920 : 1280 },
+      height: { ideal: hd ? 1080 : 720 },
+      ...(hd ? { frameRate: { ideal: 30 } } : {}),
+      facingMode: { ideal: facingMode },
+    };
+  }
+
   async function acquireMedia(video) {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Микрофон/камера недоступны в этом окружении');
@@ -169,7 +180,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       try {
         const stream = await gumWithRetry({
           audio,
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: facingMode } },
+          video: cameraConstraints(),
         });
         return { stream, video: true, notice: '' };
       } catch (e) {
@@ -710,7 +721,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       // Enable camera mid-call during an audio call.
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: facingMode } },
+          video: cameraConstraints(),
         });
         const track = stream.getVideoTracks()[0];
         if (!track) throw new Error('no video track');
@@ -772,8 +783,11 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       }
       let screenStream;
       try {
+        const hd = !!isPremium?.();
         screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 15, max: 24 } },
+          video: hd
+            ? { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 60 } }
+            : { frameRate: { ideal: 15, max: 24 } },
           audio: false,
         });
       } catch (e) {
@@ -793,13 +807,21 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       try {
         if (videoSender) await videoSender.replaceTrack(track);
         else videoSender = pc.addTrack(track, screenStream);
+        if (isPremium?.() && videoSender?.getParameters && videoSender?.setParameters) {
+          const params = videoSender.getParameters();
+          if (params && Array.isArray(params.encodings) && params.encodings.length) {
+            params.encodings[0].maxBitrate = 6_000_000;
+            params.encodings[0].maxFramerate = 60;
+            await videoSender.setParameters(params).catch(() => {});
+          }
+        }
       } catch (e) {
         stopStream(screenStream);
         onEvent('call-error', { error: 'Не удалось передать видеопоток экрана' });
         return;
       }
       track.onended = () => { if (s.sharing) this.stopScreenShare(); };
-        syncLocalState({ sharing: true, camOff: true, previewStream: screenStream });
+        syncLocalState({ sharing: true, hdSharing: !!isPremium?.(), camOff: true, previewStream: screenStream });
       await sendSig('screen', { on: true, cam: true });
     },
 
@@ -811,7 +833,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
       if (cameraTrack && cameraTrack.readyState === 'live') {
         cameraTrack.enabled = true;
         if (videoSender) await videoSender.replaceTrack(cameraTrack);
-        syncLocalState({ sharing: false, camOff: false, previewStream: null });
+        syncLocalState({ sharing: false, hdSharing: false, camOff: false, previewStream: null });
         await sendSig('screen', { on: false, cam: true });
       } else {
         // Audio-only call: remove the added video sender so remote leaves screen-share mode cleanly.
@@ -819,7 +841,7 @@ export function createCallManager({ engine, getIceServers, onState = () => {}, o
           try { pc.removeTrack(videoSender); } catch { /* noop */ }
           videoSender = null;
         }
-        syncLocalState({ sharing: false, camOff: true, previewStream: null });
+        syncLocalState({ sharing: false, hdSharing: false, camOff: true, previewStream: null });
         await sendSig('screen', { on: false, cam: false });
       }
     },

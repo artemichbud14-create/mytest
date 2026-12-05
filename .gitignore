@@ -15,3 +15,10 @@ android/app/build/
 android/app/src/main/assets/www/
 local.properties
 .idea/
+
+# Local secrets (owner key exports, payment worker issuer keys — NEVER commit)
+.dev-secrets/
+**/.dev-secrets/
+*.lcadmin
+workers/premium-webhook/.wrangler/
+workers/premium-webhook/.dev.vars
