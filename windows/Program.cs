@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Management;
 using System.Reflection;
 using Microsoft.Win32;
@@ -383,29 +384,31 @@ namespace LiteChat
                 }
                 catch { }
             }
-            StopOurWebView2Processes();
+            StopOurWebView2Processes(force: true);
             ClearStaleLocks();
             return true;
         }
 
         /// <summary>Terminates WebView2 browser roots on our UDF and waits for full exit before reusing the folder.</summary>
-        public static void StopOurWebView2Processes()
+        public static void StopOurWebView2Processes(bool force = false)
         {
             int myPid = Process.GetCurrentProcess().Id;
             var procs = QueryOurWebView2();
-            foreach (var w in procs)
+            var alivePids = new HashSet<int>();
+            if (!force && procs.Any(w => w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid))
             {
-                if (w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid)
+                try
                 {
-                    try
+                    using (var s = new ManagementObjectSearcher("SELECT ProcessId FROM Win32_Process"))
+                    using (var rs = s.Get())
                     {
-                        using (var hp = Process.GetProcessById(w.ParentPid))
-                        {
-                            if (!hp.HasExited) return; // another live host owns this UDF — do not kill under it
-                        }
+                        foreach (ManagementObject mo in rs)
+                            if (mo["ProcessId"] != null) alivePids.Add(Convert.ToInt32(mo["ProcessId"]));
                     }
-                    catch { }
                 }
+                catch { }
+                if (procs.Any(w => w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid && alivePids.Contains(w.ParentPid)))
+                    return; // another live host still owns this UDF
             }
             var waiters = new List<Process>();
             // Kill browser roots first (Chromium shuts down children itself), then any remaining children.

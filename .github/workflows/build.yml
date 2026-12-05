@@ -123,7 +123,7 @@ jobs:
             $json = $raw | ConvertFrom-Json
             if (-not $json.ok) {
               if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
-              throw "[$Label] Smoke result not ok: $raw"
+              Write-Host "[$Label] Smoke result not ok"; if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "[$Label] Smoke result not ok: $raw"
             }
             if ($json.os -notlike "10.0.*") { throw "[$Label] Manifest supportedOS missing (OS=$($json.os), expected 10.0.*)" }
             if ($json.dpiAwareness -ne "PerMonitorV2(2)") { throw "[$Label] DPI awareness is $($json.dpiAwareness), expected PerMonitorV2(2)" }
@@ -138,7 +138,7 @@ jobs:
           $p = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
           if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw "Baseline smoke timed out" }
           $p.WaitForExit()
-          if ($p.ExitCode -ne 0) { if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Baseline smoke exit $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) { if (Test-Path $res1) { Write-Host "res1: $(Get-Content $res1 -Raw)" }; if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Baseline smoke exit $($p.ExitCode)" }
           $j1 = Assert-Smoke $res1 "baseline"
           Write-Host "::notice::Baseline boot OK: runtime=$($j1.runtime), os=$($j1.os), dpi=$($j1.dpiAwareness)"
 
@@ -173,7 +173,7 @@ jobs:
             $taker = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
             if (-not $taker.WaitForExit(60000)) { Stop-Process -Id $taker.Id -Force -ErrorAction SilentlyContinue; throw "Takeover smoke timed out" }
             $taker.WaitForExit()
-            if ($taker.ExitCode -ne 0) { if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Takeover smoke exit $($taker.ExitCode)" }
+            if ($taker.ExitCode -ne 0) { if (Test-Path $resTake) { Write-Host "resTake: $(Get-Content $resTake -Raw)" }; if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Takeover smoke exit $($taker.ExitCode)" }
             $jt = Assert-Smoke $resTake "takeover"
             if (-not $holder.WaitForExit(10000)) { throw "InstanceGuard failed to close running renamed copy 'LiteChat (1).exe'" }
 
