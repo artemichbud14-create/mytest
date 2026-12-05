@@ -334,7 +334,14 @@ namespace LiteChat
                         string rawDir = rest.StartsWith("\"")
                             ? rest.Substring(1, Math.Max(0, rest.IndexOf('"', 1) - 1))
                             : rest.Split(' ')[0];
-                        if (!string.Equals(NormalizeDir(rawDir), target, StringComparison.OrdinalIgnoreCase)) continue;
+                        string procDir = NormalizeDir(rawDir);
+                        // WebView2Loader appends "\EBWebView" to the app-supplied user-data folder.
+                        if (procDir.EndsWith(@"\EBWebView", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string parent = procDir.Substring(0, procDir.Length - @"\EBWebView".Length);
+                            if (string.Equals(parent, target, StringComparison.OrdinalIgnoreCase)) procDir = parent;
+                        }
+                        if (!string.Equals(procDir, target, StringComparison.OrdinalIgnoreCase)) continue;
                         list.Add(new Wv2Proc
                         {
                             Pid = Convert.ToInt32(pidObj),
@@ -382,19 +389,6 @@ namespace LiteChat
         {
             int myPid = Process.GetCurrentProcess().Id;
             GuardLog("startup pid=" + myPid + " udf=" + AppPaths.EffectiveUserDataDir + " holders=" + DescribeHolders());
-            if (StartupOptions.SmokeTest)
-            {
-                try
-                {
-                    using (var s = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedgewebview2.exe'"))
-                    using (var rs = s.Get())
-                    {
-                        foreach (ManagementObject mo in rs)
-                            GuardLog("wv2 pid=" + mo["ProcessId"] + " ppid=" + mo["ParentProcessId"] + " cmd=" + (mo["CommandLine"] as string ?? "<null>"));
-                    }
-                }
-                catch (Exception ex) { GuardLog("wmi dump error: " + ex.Message); }
-            }
             var hostPids = new HashSet<int>();
             foreach (var w in QueryOurWebView2())
             {
