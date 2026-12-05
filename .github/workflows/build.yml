@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: v1.1.2
+  RELEASE_TAG: v1.1.3
 
 jobs:
   verify:
@@ -109,35 +109,114 @@ jobs:
           Copy-Item $exe out/LiteChat.exe
           Get-Item out/LiteChat.exe | Select-Object Name, Length
           (Get-FileHash out/LiteChat.exe -Algorithm SHA256).Hash
-      - name: Smoke-launch LiteChat.exe (real WebView2 boot & app load)
-        shell: powershell
+      - name: Smoke-launch LiteChat.exe (manifest/DPI, Cyrillic UDF, renamed-copy takeover)
+        shell: pwsh
         run: |
-          trap { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
           $ErrorActionPreference = "Stop"
           $exePath = (Resolve-Path "out/LiteChat.exe").Path
-          $resFile = Join-Path $env:TEMP "litechat-smoke-ci.json"
-          if (Test-Path $resFile) { Remove-Item $resFile -Force }
-          $env:LITECHAT_SMOKE_RESULT = $resFile
-          $proc = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
-          if (-not $proc.WaitForExit(90000)) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
-            if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
-            throw "LiteChat.exe smoke launch timed out after 90s"
+          $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
+          $tmpLong = [System.IO.Path]::GetTempPath()
+          $res1 = Join-Path $tmpLong "litechat-smoke-base.json"
+          $resHold = Join-Path $tmpLong "litechat-smoke-hold.json"
+          $resTake = Join-Path $tmpLong "litechat-smoke-takeover.json"
+          $resReuse = Join-Path $tmpLong "litechat-smoke-reuse.json"
+          trap {
+            $msg = $_.Exception.Message -replace "`r|`n", " | "
+            Write-Host "::error::SMOKE FAIL: $msg"
+            foreach ($rf in @($res1, $resHold, $resTake, $resReuse)) {
+              if (Test-Path $rf) {
+                $c = (Get-Content $rf -Raw) -replace "`r|`n", " "
+                if ($c.Length -gt 1500) { $c = $c.Substring(0, 1500) }
+                Write-Host "::error::$(Split-Path $rf -Leaf): $c"
+              }
+            }
+            if (Test-Path $logFile) {
+              $lines = Get-Content $logFile | Where-Object { $_ -match '\[guard\]|attempt=1 |attempt=0 |0x800' }
+              $tail = (($lines | Select-Object -Last 25) -join " || ") -replace "%", "%25"
+              if ($tail.Length -gt 3500) { $tail = $tail.Substring($tail.Length - 3500) }
+              Write-Host "::error::startup-error.log: $tail"
+            }
+            exit 1
           }
-          $proc.WaitForExit()
-          $code = $proc.ExitCode
-          Write-Host "Exit code: $code"
-          $raw = if (Test-Path $resFile) { Get-Content $resFile -Raw } else { "<no result file>" }
-          Write-Host "Smoke JSON: $raw"
-          if ($code -ne 0) {
-            $logFile = Join-Path $env:LOCALAPPDATA "LiteChat/startup-error.log"
-            if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
-            throw "LiteChat.exe smoke launch failed (exit $code): $raw"
+
+          function Assert-Smoke([string]$ResPath, [string]$Label) {
+            $raw = if (Test-Path $ResPath) { Get-Content $ResPath -Raw } else { "<no result file>" }
+            Write-Host "[$Label] Smoke JSON: $raw"
+            $json = $raw | ConvertFrom-Json
+            if (-not $json.ok) {
+              if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }
+              Write-Host "[$Label] Smoke result not ok"; if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "[$Label] Smoke result not ok: $raw"
+            }
+            if ($json.os -notlike "10.0.*") { throw "[$Label] Manifest supportedOS missing (OS=$($json.os), expected 10.0.*)" }
+            if ($json.dpiAwareness -ne "PerMonitorV2(2)") { throw "[$Label] DPI awareness is $($json.dpiAwareness), expected PerMonitorV2(2)" }
+            return $json
           }
-          $json = $raw | ConvertFrom-Json
-          if (-not $json.ok) { throw "Smoke result not ok: $raw" }
-          Write-Host "::notice::LiteChat.exe booted in WebView2 OK: runtime=$($json.runtime), detail=$($json.detail)"
+
+          # 1. Baseline real WebView2 boot
+          $tmpLong = [System.IO.Path]::GetTempPath()
+          $res1 = Join-Path $tmpLong "litechat-smoke-base.json"
+          Remove-Item $res1 -Force -ErrorAction SilentlyContinue
+          $env:LITECHAT_SMOKE_RESULT = $res1
+          Remove-Item Env:\LITECHAT_SMOKE_UDF -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
+          if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw "Baseline smoke timed out" }
+          $p.WaitForExit()
+          if ($p.ExitCode -ne 0) { if (Test-Path $res1) { Write-Host "res1: $(Get-Content $res1 -Raw)" }; if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Baseline smoke exit $($p.ExitCode)" }
+          $j1 = Assert-Smoke $res1 "baseline"
+          Write-Host "::notice::Baseline boot OK: runtime=$($j1.runtime), os=$($j1.os), dpi=$($j1.dpiAwareness)"
+
+          # 2. Cyrillic UDF + already-running renamed copy "LiteChat (1).exe" holding the profile
+          $cyrRoot = Join-Path $env:TEMP "Артем"
+          $cyrUdf = Join-Path $cyrRoot "AppData\Local\LiteChat\WebView2Data"
+          $renamedExe = Join-Path $cyrRoot "LiteChat (1).exe"
+          New-Item -ItemType Directory -Force -Path $cyrUdf | Out-Null
+          Copy-Item $exePath $renamedExe -Force
+          $resHold = Join-Path $tmpLong "litechat-smoke-hold.json"
+          $resTake = Join-Path $tmpLong "litechat-smoke-takeover.json"
+          $resReuse = Join-Path $tmpLong "litechat-smoke-reuse.json"
+          Remove-Item $resHold, $resTake, $resReuse -Force -ErrorAction SilentlyContinue
+          $env:LITECHAT_SMOKE_UDF = $cyrUdf
+          $env:LITECHAT_SMOKE_KEEP_UDF = "1"
+          $env:LITECHAT_SMOKE_HOLD_MS = "25000"
+          $env:LITECHAT_SMOKE_RESULT = $resHold
+          try {
+            $holder = Start-Process -FilePath $renamedExe -ArgumentList "--smoke-test" -PassThru
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Test-Path $resHold)) {
+              if ($holder.HasExited) { throw "Holder copy exited early (code $($holder.ExitCode))" }
+              if ((Get-Date) -gt $deadline) { throw "Holder copy did not finish WebView2 boot in 60s" }
+              Start-Sleep -Milliseconds 300
+            }
+            $jh = Assert-Smoke $resHold "holder Cyrillic"
+            if ($jh.udf -notmatch '[^\x00-\x7F]') { throw "Holder UDF must contain non-ASCII (Cyrillic) chars: $($jh.udf)" }
+
+            # Second launch with a different exe name on the SAME live UDF must take over without 0x8007139F
+            $env:LITECHAT_SMOKE_HOLD_MS = "0"
+            $env:LITECHAT_SMOKE_RESULT = $resTake
+            $taker = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -PassThru
+            if (-not $taker.WaitForExit(60000)) { Stop-Process -Id $taker.Id -Force -ErrorAction SilentlyContinue; throw "Takeover smoke timed out" }
+            $taker.WaitForExit()
+            if ($taker.ExitCode -ne 0) { if (Test-Path $resTake) { Write-Host "resTake: $(Get-Content $resTake -Raw)" }; if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Takeover smoke exit $($taker.ExitCode)" }
+            $jt = Assert-Smoke $resTake "takeover"
+            if (-not $holder.WaitForExit(10000)) { throw "InstanceGuard failed to close running renamed copy 'LiteChat (1).exe'" }
+
+            # 3. Reuse the existing Cyrillic profile again (stale locks / persisted storage)
+            $env:LITECHAT_SMOKE_RESULT = $resReuse
+            $reuse = Start-Process -FilePath $renamedExe -ArgumentList "--smoke-test" -PassThru
+            if (-not $reuse.WaitForExit(60000)) { Stop-Process -Id $reuse.Id -Force -ErrorAction SilentlyContinue; throw "Reuse smoke timed out" }
+            $reuse.WaitForExit()
+            if ($reuse.ExitCode -ne 0) { if (Test-Path $logFile) { Write-Host (Get-Content $logFile -Raw) }; throw "Reuse smoke exit $($reuse.ExitCode)" }
+            $jr = Assert-Smoke $resReuse "reuse Cyrillic"
+            Write-Host "::notice::Cyrillic UDF + renamed-copy takeover + profile reuse OK: udf=$($jr.udf), detail=$($jr.detail)"
+          }
+          finally {
+            Remove-Item Env:\LITECHAT_SMOKE_UDF -ErrorAction SilentlyContinue
+            Remove-Item Env:\LITECHAT_SMOKE_KEEP_UDF -ErrorAction SilentlyContinue
+            Remove-Item Env:\LITECHAT_SMOKE_HOLD_MS -ErrorAction SilentlyContinue
+            Remove-Item Env:\LITECHAT_SMOKE_RESULT -ErrorAction SilentlyContinue
+            Get-Process -Name "msedgewebview2" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-Item $cyrRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v6
         with:
           name: LiteChat-Windows-exe
@@ -240,16 +319,20 @@ jobs:
           cd release
           sha256sum LiteChat.exe LiteChat.apk LiteChat.html > SHA256SUMS.txt
           cat > NOTES.md <<'EOF'
-          ## LiteChat 1.1.2 — исправление запуска на Windows (0x8007139F) и видео в звонках
+          ## LiteChat 1.1.3 — окончательное исправление 0x8007139F на Windows (масштаб экрана, кириллица, копии .exe)
 
-          ### 🪟 Исправлено в 1.1.2 — запуск LiteChat.exe на Windows
-          - Устранён сбой запуска **`0x8007139F (ERROR_INVALID_STATE)`** при инициализации WebView2:
-            - обнаружение уже запущенной старой копии LiteChat (можно закрыть её или переключиться на неё) и очистка только своих зависших процессов `msedgewebview2.exe` и lock-файлов — **аккаунт и переписка не удаляются**;
-            - до 5 автоматических попыток запуска с пересозданием контрола WebView2 и ожиданием раскладки развёрнутого окна;
-            - автоматический переход на программный рендеринг (`--disable-gpu`) в RDP/ВМ и при сбое GPU (камера и показ экрана продолжают работать);
-            - автовосстановление окна, если процесс WebView2 упал при переподключении по RDP;
-            - если запуск всё же не удался — понятное окно на русском: **«Повторить»**, **«Открыть в браузере»**, **«Обновить WebView2»**, **«Новый профиль (с копией)»** и **«Копировать диагностику»** (лог также пишется в `%LOCALAPPDATA%\LiteChat\startup-error.log`).
-          - В CI добавлен реальный запуск `LiteChat.exe --smoke-test` на Windows: проверяется инициализация WebView2, загрузка приложения и доступность WebCrypto.
+          ### 🪟 Исправлено в 1.1.3 — почему 1.1.2 всё ещё выдавала 0x8007139F
+          По подтверждённым кейсам команды Microsoft Edge WebView2 ошибка **`0x8007139F`** при создании окна возникает из-за несовпадения конфигурации между приложением и `msedgewebview2.exe`. В 1.1.3 устранены все три причины:
+          - **Манифест Windows + PerMonitorV2 DPI:** добавлен `app.manifest` (`supportedOS` Windows 10/11, `PerMonitorV2`, `gdiScaling=false`) и вызов `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` до создания окна. Раньше Windows запускала `.exe` в режиме Windows 8 без поддержки масштаба — на экранах с масштабом **125% / 150% / 175%** WebView2 отказывался создавать контроллер с `0x8007139F`.
+          - **Неизменные аргументы браузера на профиле:** аргументы WebView2 больше не меняются между повторными попытками на живом профиле (в 1.1.2 добавление `--disable-gpu` со 2-й попытки само могло вызвать `0x8007139F`). Перед каждой повторной попыткой старые процессы `msedgewebview2.exe` нашей папки корректно завершаются и дожидаются выхода. Включён `ExclusiveUserDataFolderAccess`, навигация выполняется через `CoreWebView2.Navigate`. `--no-sandbox` по-прежнему включается **только** в CI/Session 0, никогда на обычном рабочем столе.
+          - **Поиск копий с любым именем (`LiteChat (1).exe`):** владелец папки профиля определяется через WMI по `--user-data-dir` и `ParentProcessId`, а не по имени файла — повторно скачанные `LiteChat (1).exe`, `LiteChat (2).exe` больше не конфликтуют. Учитывается подпапка `\EBWebView`, которую `WebView2Loader` добавляет к `--user-data-dir`, короткие 8.3-пути (`USER~1`) раскрываются через `GetLongPathNameW`; также учитываются `WEBVIEW2_USER_DATA_FOLDER` и политика реестра `Edge\WebView2\UserDataFolder`. Проверена работа с кириллическими путями профиля (`C:\Users\Артем\...`).
+          - **Подробная диагностика:** окно ошибки и `%LOCALAPPDATA%\LiteChat\startup-error.log` теперь показывают точный этап сбоя (`CreateAsync` / `EnsureCoreWebView2Async`), реальную версию ОС, режим DPI и масштаб, кто держит папку профиля, переменные `WEBVIEW2_*` и записи совместимости AppCompat `Layers`.
+          - **CI:** реальный запуск `LiteChat.exe` на Windows проверяет манифест (`10.0.*`) и `PerMonitorV2`, запуск на кириллическом пути `...\Артем\...`, автоматический перехват профиля у работающей копии `LiteChat (1).exe` и повторный запуск на том же профиле.
+
+          ### 🪟 Что было исправлено в 1.1.2 — самовосстановление запуска на Windows
+          - Обнаружение запущенной копии LiteChat и очистка только своих зависших процессов `msedgewebview2.exe` и lock-файлов — **аккаунт и переписка не удаляются**.
+          - До 5 автоматических попыток запуска, автоматический программный рендеринг в RDP/ВМ и при сбое GPU (камера и показ экрана работают), автовосстановление окна после переподключения по RDP.
+          - Понятное окно на русском при сбое: **«Повторить»**, **«Открыть в браузере»**, **«Обновить WebView2»**, **«Новый профиль (с копией)»** (старая папка сохраняется с датой) и **«Копировать диагностику»**.
 
           ### 🔥 Исправлено в 1.1.1 (важное обновление)
           - **Видео и показ экрана теперь видны на обоих устройствах (ПК ↔ телефон):** устранена взаимная блокировка SDP-предложений (glare) при принятии звонка — добавлен корректный `rollback` и строгая очерёдность сигналов.
@@ -291,9 +374,9 @@ jobs:
           {
             ls -lh
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.2" --notes-file NOTES.md
+              gh release edit "$RELEASE_TAG" --title "LiteChat 1.1.3" --notes-file NOTES.md
             else
-              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.2" --notes-file NOTES.md
+              gh release create "$RELEASE_TAG" --target "${{ github.sha }}" --title "LiteChat 1.1.3" --notes-file NOTES.md
             fi
             gh release upload "$RELEASE_TAG" LiteChat.exe LiteChat.apk LiteChat.html SHA256SUMS.txt --clobber
             gh release view "$RELEASE_TAG"

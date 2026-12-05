@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Management;
 using System.Reflection;
+using Microsoft.Win32;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -35,6 +37,11 @@ namespace LiteChat
         private static void Main(string[] args)
         {
             AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
+            // MUST run before any HWND is created: WebView2 controller creation fails with 0x8007139F
+            // when host process DPI awareness differs from msedgewebview2.exe (scaled displays 125%/150%).
+            try { NativeMethods.SetProcessDpiAwarenessContext(new IntPtr(-4)); } // PER_MONITOR_AWARE_V2
+            catch { try { NativeMethods.SetProcessDPIAware(); } catch { } }
+
             foreach (string a in args ?? new string[0])
             {
                 if (string.Equals(a, "--smoke-test", StringComparison.OrdinalIgnoreCase)) StartupOptions.SmokeTest = true;
@@ -43,7 +50,15 @@ namespace LiteChat
             if (StartupOptions.SmokeTest)
             {
                 string stamp = Guid.NewGuid().ToString("N").Substring(0, 8);
-                StartupOptions.UserDataDir = Path.Combine(Path.GetTempPath(), "LiteChatSmoke-" + stamp);
+                StartupOptions.UserDataDir = Environment.GetEnvironmentVariable("LITECHAT_SMOKE_UDF");
+                if (string.IsNullOrWhiteSpace(StartupOptions.UserDataDir))
+                    StartupOptions.UserDataDir = Path.Combine(Path.GetTempPath(), "LiteChatSmoke-" + stamp);
+                try
+                {
+                    Directory.CreateDirectory(StartupOptions.UserDataDir);
+                    StartupOptions.UserDataDir = InstanceGuard.CanonicalizeUserDataDir(StartupOptions.UserDataDir);
+                }
+                catch { }
                 StartupOptions.SmokeResultFile = Environment.GetEnvironmentVariable("LITECHAT_SMOKE_RESULT");
                 if (string.IsNullOrWhiteSpace(StartupOptions.SmokeResultFile))
                     StartupOptions.SmokeResultFile = Path.Combine(Path.GetTempPath(), "litechat-smoke-" + stamp + ".json");
@@ -57,11 +72,14 @@ namespace LiteChat
         private static void RunApp()
         {
             EnsureNativeLoaderLoaded();
-            if (!StartupOptions.SmokeTest && !InstanceGuard.EnsureSingleInstance()) return;
+            if (!InstanceGuard.EnsureSingleInstance()) return;
             Application.Run(new MainForm());
             if (StartupOptions.SmokeTest)
             {
-                try { if (Directory.Exists(StartupOptions.UserDataDir)) Directory.Delete(StartupOptions.UserDataDir, true); } catch { }
+                if (Environment.GetEnvironmentVariable("LITECHAT_SMOKE_KEEP_UDF") != "1")
+                {
+                    try { if (Directory.Exists(StartupOptions.UserDataDir)) Directory.Delete(StartupOptions.UserDataDir, true); } catch { }
+                }
                 if (!File.Exists(StartupOptions.SmokeResultFile))
                 {
                     WriteSmokeResult(false, "Exited before smoke check completed");
@@ -80,7 +98,11 @@ namespace LiteChat
                 var payload = new Dictionary<string, object>
                 {
                     { "ok", ok }, { "detail", detail }, { "runtime", ver },
-                    { "rdp", SystemInformation.TerminalServerSession }, { "ts", DateTime.UtcNow.ToString("o") },
+                    { "rdp", SystemInformation.TerminalServerSession },
+                    { "os", Environment.OSVersion.Version.ToString() },
+                    { "dpiAwareness", NativeMethods.GetDpiAwarenessMode() },
+                    { "udf", AppPaths.EffectiveUserDataDir },
+                    { "ts", DateTime.UtcNow.ToString("o") },
                 };
                 File.WriteAllText(StartupOptions.SmokeResultFile, new JavaScriptSerializer().Serialize(payload), Encoding.UTF8);
             }
@@ -158,7 +180,35 @@ namespace LiteChat
             return Path.Combine(Path.GetTempPath(), "LiteChat");
         }
 
-        public static string UserDataDir => StartupOptions.UserDataDir ?? Path.Combine(Root, "WebView2Data");
+        /// <summary>
+        /// The folder WebView2 actually uses: explicit env/policy overrides take effect inside WebView2Loader,
+        /// so lock cleanup & orphan detection MUST inspect the effective folder, not just our default path.
+        /// </summary>
+        public static string EffectiveUserDataDir
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(StartupOptions.UserDataDir)) return StartupOptions.UserDataDir;
+                string env = Environment.GetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER");
+                if (!string.IsNullOrWhiteSpace(env)) return env;
+                string policy = ReadPolicyUdf(RegistryHive.CurrentUser) ?? ReadPolicyUdf(RegistryHive.LocalMachine);
+                if (!string.IsNullOrWhiteSpace(policy)) return policy;
+                return Path.Combine(Root, "WebView2Data");
+            }
+        }
+
+        private static string ReadPolicyUdf(RegistryHive hive)
+        {
+            try
+            {
+                using (var baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = baseKey.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Edge\WebView2"))
+                {
+                    return k?.GetValue("UserDataFolder") as string;
+                }
+            }
+            catch { return null; }
+        }
     }
 
     internal static class NativeMethods
@@ -174,76 +224,103 @@ namespace LiteChat
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
-    }
 
-    /** Prevents two copies fighting over WebView2Data (0x8007139F) and cleans up orphaned renderer processes. */
-    internal static class InstanceGuard
-    {
-        public static bool EnsureSingleInstance()
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetThreadDpiAwarenessContext();
+
+        [DllImport("user32.dll")]
+        public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        /// <summary>Expands 8.3 short names (e.g. RUNNER~1 / ARTEM~1) so UDF comparison matches Chromium's canonical path.</summary>
+        public static string ToLongPath(string path)
         {
-            int myPid = Process.GetCurrentProcess().Id;
-            var others = new List<Process>();
+            if (string.IsNullOrWhiteSpace(path)) return path;
             try
             {
-                foreach (var p in Process.GetProcessesByName("LiteChat"))
+                var sb = new StringBuilder(1024);
+                uint len = GetLongPathName(path, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) return sb.ToString();
+                if (len > 0)
                 {
-                    if (p.Id != myPid) others.Add(p);
+                    sb = new StringBuilder((int)len + 2);
+                    if (GetLongPathName(path, sb, (uint)sb.Capacity) > 0) return sb.ToString();
                 }
             }
             catch { }
-
-            foreach (var p in others)
-            {
-                try
-                {
-                    if (p.HasExited) continue;
-                    if (p.MainWindowHandle != IntPtr.Zero)
-                    {
-                        var choice = MessageBox.Show(
-                            "Другая копия LiteChat уже запущена (возможно, предыдущая версия).\n\n" +
-                            "«Да» — закрыть запущенную копию и открыть эту.\n" +
-                            "«Нет» — просто переключиться на уже открытое окно.",
-                            "LiteChat уже запущен",
-                            MessageBoxButtons.YesNo,
-                            MessageBoxIcon.Question);
-                        if (choice == DialogResult.No)
-                        {
-                            NativeMethods.ShowWindowAsync(p.MainWindowHandle, 9); // SW_RESTORE
-                            NativeMethods.SetForegroundWindow(p.MainWindowHandle);
-                            return false;
-                        }
-                        p.CloseMainWindow();
-                        if (!p.WaitForExit(4000)) p.Kill();
-                    }
-                    else
-                    {
-                        // Windowless leftover LiteChat process
-                        p.Kill();
-                    }
-                }
-                catch { }
-            }
-            KillOrphanedWebView2();
-            ClearStaleLocks();
-            return true;
+            return path;
         }
 
-        /// <summary>Kills ONLY msedgewebview2.exe processes bound to our own user-data folder when no LiteChat host is alive.</summary>
-        public static void KillOrphanedWebView2()
+        public static string GetDpiAwarenessMode()
         {
             try
             {
-                bool hostAlive = false;
-                int myPid = Process.GetCurrentProcess().Id;
-                foreach (var p in Process.GetProcessesByName("LiteChat"))
-                {
-                    if (p.Id != myPid && !p.HasExited) { hostAlive = true; break; }
-                }
-                if (hostAlive) return;
+                int v = GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext());
+                // -1 invalid, 0 unaware, 1 system, 2 per-monitor
+                return v == 2 ? "PerMonitorV2(2)" : v.ToString();
+            }
+            catch { return "unknown"; }
+        }
+    }
 
-                string udf = AppPaths.UserDataDir;
+    /// <summary>
+    /// Finds WebView2 browser processes attached to our effective user-data folder via WMI (regardless of
+    /// whether the host exe is named LiteChat.exe, "LiteChat (1).exe" or anything else) and resolves their
+    /// host process through ParentProcessId. Prevents UDF/option/DPI mismatch (0x8007139F).
+    /// </summary>
+    internal static class InstanceGuard
+    {
+        private sealed class Wv2Proc
+        {
+            public int Pid;
+            public int ParentPid;
+            public string CommandLine;
+            public bool IsBrowserRoot => string.IsNullOrEmpty(CommandLine) || CommandLine.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
+        private static string NormalizeDir(string p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return "";
+            p = Environment.ExpandEnvironmentVariables(p.Trim().Trim('"'));
+            p = p.Replace("${local_app_data}", Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
+                 .Replace("${user_profile}", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            try { p = Path.GetFullPath(p); } catch { }
+            p = NativeMethods.ToLongPath(p);
+            if (p.StartsWith(@"\\?\", StringComparison.Ordinal)) p = p.Substring(4);
+            return p.TrimEnd('\\');
+        }
+
+        /// <summary>Returns the canonical long path for a UDF (creating it first so 8.3 segments expand).</summary>
+        public static string CanonicalizeUserDataDir(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return raw;
+            string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'))
+                .Replace("${local_app_data}", Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
+                .Replace("${user_profile}", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            string full = Path.GetFullPath(expanded);
+            try { Directory.CreateDirectory(full); } catch { }
+            string longPath = NativeMethods.ToLongPath(full);
+            if (longPath.StartsWith(@"\\?\", StringComparison.Ordinal)) longPath = longPath.Substring(4);
+            return longPath.TrimEnd('\\');
+        }
+
+        private static List<Wv2Proc> QueryOurWebView2()
+        {
+            var list = new List<Wv2Proc>();
+            try
+            {
+                string target = NormalizeDir(AppPaths.EffectiveUserDataDir);
+                if (string.IsNullOrEmpty(target)) return list;
                 using (var searcher = new ManagementObjectSearcher(
-                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedgewebview2.exe'"))
+                    "SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedgewebview2.exe'"))
                 using (var results = searcher.Get())
                 {
                     foreach (ManagementObject mo in results)
@@ -251,18 +328,209 @@ namespace LiteChat
                         string cmd = mo["CommandLine"] as string;
                         object pidObj = mo["ProcessId"];
                         if (string.IsNullOrEmpty(cmd) || pidObj == null) continue;
-                        if (cmd.IndexOf(udf, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                        try { Process.GetProcessById(Convert.ToInt32(pidObj)).Kill(); } catch { }
+                        int idx = cmd.IndexOf("--user-data-dir=", StringComparison.OrdinalIgnoreCase);
+                        if (idx < 0) continue;
+                        string rest = cmd.Substring(idx + "--user-data-dir=".Length).TrimStart();
+                        string rawDir = rest.StartsWith("\"")
+                            ? rest.Substring(1, Math.Max(0, rest.IndexOf('"', 1) - 1))
+                            : rest.Split(' ')[0];
+                        string procDir = NormalizeDir(rawDir);
+                        // WebView2Loader appends "\EBWebView" to the app-supplied user-data folder.
+                        if (procDir.EndsWith(@"\EBWebView", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string parent = procDir.Substring(0, procDir.Length - @"\EBWebView".Length);
+                            if (string.Equals(parent, target, StringComparison.OrdinalIgnoreCase)) procDir = parent;
+                        }
+                        if (!string.Equals(procDir, target, StringComparison.OrdinalIgnoreCase)) continue;
+                        list.Add(new Wv2Proc
+                        {
+                            Pid = Convert.ToInt32(pidObj),
+                            ParentPid = mo["ParentProcessId"] == null ? 0 : Convert.ToInt32(mo["ParentProcessId"]),
+                            CommandLine = cmd,
+                        });
                     }
                 }
             }
             catch { }
+            return list;
+        }
+
+        public static string DescribeHolders()
+        {
+            var procs = QueryOurWebView2();
+            if (procs.Count == 0) return "нет (папку никто не держит)";
+            var parts = new List<string>();
+            foreach (var root in procs)
+            {
+                if (!root.IsBrowserRoot) continue;
+                string hostName = "неизвестно";
+                try { using (var hp = Process.GetProcessById(root.ParentPid)) hostName = hp.ProcessName + " (PID " + hp.Id + ")"; }
+                catch { hostName = "хозяин завершён, осиротевший PID " + root.Pid; }
+                parts.Add(hostName + " -> msedgewebview2 PID " + root.Pid);
+            }
+            return parts.Count == 0 ? procs.Count + " дочерних процессов" : string.Join("; ", parts.ToArray());
+        }
+
+        public static void GuardLog(string message)
+        {
+            if (!StartupOptions.SmokeTest && !StartupOptions.Debug) return;
+            try
+            {
+                Directory.CreateDirectory(AppPaths.Root);
+                File.AppendAllText(
+                    Path.Combine(AppPaths.Root, "startup-error.log"),
+                    $"[{DateTime.Now:HH:mm:ss.fff}] [guard] {message}\r\n",
+                    Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public static bool EnsureSingleInstance()
+        {
+            int myPid = Process.GetCurrentProcess().Id;
+            GuardLog("startup pid=" + myPid + " udf=" + AppPaths.EffectiveUserDataDir + " holders=" + DescribeHolders());
+            var hostPids = new HashSet<int>();
+            foreach (var w in QueryOurWebView2())
+            {
+                if (w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid) hostPids.Add(w.ParentPid);
+            }
+            // Also catch a second copy that is still between process start and browser launch (same exe path).
+            try
+            {
+                string myPath = Process.GetCurrentProcess().MainModule.FileName;
+                foreach (var p in Process.GetProcesses())
+                {
+                    try
+                    {
+                        if (p.Id == myPid || p.MainModule?.FileName == null) continue;
+                        if (string.Equals(p.MainModule.FileName, myPath, StringComparison.OrdinalIgnoreCase)) hostPids.Add(p.Id);
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
+
+            foreach (int pid in hostPids)
+            {
+                try
+                {
+                    using (var p = Process.GetProcessById(pid))
+                    {
+                        if (p.HasExited) continue;
+                        if (StartupOptions.SmokeTest || !Environment.UserInteractive)
+                        {
+                            p.Kill();
+                            try { p.WaitForExit(3000); } catch { }
+                        }
+                        else if (p.MainWindowHandle != IntPtr.Zero)
+                        {
+                            var choice = MessageBox.Show(
+                                "Другая копия LiteChat уже запущена (" + p.ProcessName + ").\n" +
+                                "Из-за неё Windows не даёт открыть второе окно на том же профиле (ошибка 0x8007139F).\n\n" +
+                                "«Да» — закрыть запущенную копию и открыть эту.\n" +
+                                "«Нет» — просто переключиться на уже открытое окно.",
+                                "LiteChat уже запущен",
+                                MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Question);
+                            if (choice == DialogResult.No)
+                            {
+                                NativeMethods.ShowWindowAsync(p.MainWindowHandle, 9); // SW_RESTORE
+                                NativeMethods.SetForegroundWindow(p.MainWindowHandle);
+                                return false;
+                            }
+                            p.CloseMainWindow();
+                            if (!p.WaitForExit(4000)) p.Kill();
+                        }
+                        else
+                        {
+                            p.Kill();
+                        }
+                    }
+                }
+                catch { }
+            }
+            GuardLog("terminating hostPids=" + string.Join(",", hostPids.ToArray()));
+            StopOurWebView2Processes(force: true);
+            ClearStaleLocks();
+            GuardLog("after cleanup holders=" + DescribeHolders());
+            return true;
+        }
+
+        private static Dictionary<int, int> SnapshotProcessParents()
+        {
+            var map = new Dictionary<int, int>();
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId FROM Win32_Process"))
+                using (var rs = s.Get())
+                {
+                    foreach (ManagementObject mo in rs)
+                    {
+                        if (mo["ProcessId"] == null) continue;
+                        map[Convert.ToInt32(mo["ProcessId"])] = mo["ParentProcessId"] == null ? 0 : Convert.ToInt32(mo["ParentProcessId"]);
+                    }
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        /// <summary>
+        /// Terminates WebView2 browser roots on our UDF plus their entire descendant tree (renderers, GPU,
+        /// utility, crashpad-handler) and waits until Windows has torn all of them down before reusing the folder.
+        /// </summary>
+        public static void StopOurWebView2Processes(bool force = false)
+        {
+            int myPid = Process.GetCurrentProcess().Id;
+            var procs = QueryOurWebView2();
+            if (procs.Count == 0) return;
+            var tree = SnapshotProcessParents();
+            if (!force && procs.Any(w => w.IsBrowserRoot && w.ParentPid > 0 && w.ParentPid != myPid && tree.ContainsKey(w.ParentPid)))
+                return; // another live host still owns this UDF
+
+            var toKill = new HashSet<int>();
+            foreach (var w in procs) toKill.Add(w.Pid);
+            // Expand to all descendants of our browser roots.
+            bool added = true;
+            while (added)
+            {
+                added = false;
+                foreach (var kv in tree)
+                {
+                    if (kv.Key != myPid && toKill.Contains(kv.Value) && !toKill.Contains(kv.Key))
+                    {
+                        toKill.Add(kv.Key);
+                        added = true;
+                    }
+                }
+            }
+            GuardLog("killing wv2 tree pids=" + string.Join(",", toKill.ToArray()));
+            // Kill browser roots first so Chromium does not respawn children, then descendants.
+            foreach (var w in procs)
+            {
+                if (!w.IsBrowserRoot) continue;
+                try { Process.GetProcessById(w.Pid).Kill(); } catch { }
+            }
+            System.Threading.Thread.Sleep(150);
+            foreach (int pid in toKill)
+            {
+                try { Process.GetProcessById(pid).Kill(); } catch { }
+            }
+            var deadline = DateTime.UtcNow.AddSeconds(6);
+            while (DateTime.UtcNow < deadline)
+            {
+                var left = SnapshotProcessParents();
+                if (!toKill.Any(p => left.ContainsKey(p))) break;
+                System.Threading.Thread.Sleep(100);
+            }
+            System.Threading.Thread.Sleep(150);
         }
 
         /// <summary>Removes crash lock markers only — never touches Local Storage / IndexedDB / account.</summary>
         public static void ClearStaleLocks()
         {
-            string udf = AppPaths.UserDataDir;
+            string udf = AppPaths.EffectiveUserDataDir;
             string[] locks =
             {
                 Path.Combine(udf, "lockfile"),
@@ -290,9 +558,13 @@ namespace LiteChat
         private bool appReady;
         private bool forceSoftwareGpu;
         private bool recovering;
+        private string lastInitStage = "запуск";
+        private string currentBrowserArgs = "";
 
         public MainForm()
         {
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
             Text = "LiteChat";
             Width = 1080;
             Height = 720;
@@ -352,15 +624,53 @@ namespace LiteChat
             catch { /* older Windows */ }
         }
 
+        /// <summary>
+        /// Browser args MUST stay identical for every attempt on the same user-data folder while any browser
+        /// process may exist — changing them mid-session (e.g. adding --disable-gpu) triggers 0x8007139F.
+        /// --no-sandbox is NEVER passed on an interactive user desktop (CI / Session 0 only).
+        /// </summary>
+        private string BuildBrowserArgs()
+        {
+            string args = "--no-first-run --no-default-browser-check";
+            bool nonInteractive = StartupOptions.SmokeTest || !Environment.UserInteractive;
+            if (nonInteractive || forceSoftwareGpu || SystemInformation.TerminalServerSession)
+                args += " --disable-gpu";
+            if (nonInteractive)
+                args += " --no-sandbox";
+            return args;
+        }
+
+        private async Task AttachWebView2Async(string userData, string browserArgs)
+        {
+            lastInitStage = "CreateAsync (создание окружения)";
+            var opts = new CoreWebView2EnvironmentOptions(browserArgs) { ExclusiveUserDataFolderAccess = true };
+            var env = await CoreWebView2Environment.CreateAsync(null, userData, opts);
+            lastInitStage = "EnsureCoreWebView2Async (создание контроллера окна)";
+            await webView.EnsureCoreWebView2Async(env);
+            lastInitStage = "Navigate (загрузка интерфейса)";
+            ConfigureCore(webView.CoreWebView2);
+            webView.CoreWebView2.Navigate(HostOrigin + "/index.html");
+        }
+
         private async Task InitializeAsync(bool allowProfileRepair = false)
         {
             if (initInProgress) return;
             initInProgress = true;
             try
             {
-                string userData = AppPaths.UserDataDir;
-                Directory.CreateDirectory(userData);
+                string userData = InstanceGuard.CanonicalizeUserDataDir(AppPaths.EffectiveUserDataDir);
+                if (!string.IsNullOrWhiteSpace(StartupOptions.UserDataDir)) StartupOptions.UserDataDir = userData;
                 if (SystemInformation.TerminalServerSession) forceSoftwareGpu = true;
+                currentBrowserArgs = BuildBrowserArgs();
+
+                if (allowProfileRepair)
+                {
+                    CreateWebView();
+                    InstanceGuard.StopOurWebView2Processes();
+                    MoveProfileAside(userData);
+                    await AttachWebView2Async(userData, currentBrowserArgs);
+                    return;
+                }
 
                 Exception lastError = null;
                 int maxAttempts = StartupOptions.SmokeTest ? 4 : 5;
@@ -368,26 +678,14 @@ namespace LiteChat
                 {
                     try
                     {
-                        if (webView.CoreWebView2 != null || attempt > 1)
+                        if (attempt > 1)
                         {
                             CreateWebView();
-                            await Task.Delay(120);
+                            InstanceGuard.StopOurWebView2Processes();
+                            InstanceGuard.ClearStaleLocks();
+                            await Task.Delay(200);
                         }
-                        string baseArgs = "--no-first-run --no-default-browser-check";
-                        // Session 0 (Windows service / CI runner) has no interactive desktop: Chromium sandbox & GPU
-                        // cannot initialize there. Interactive user desktops always keep the sandbox enabled.
-                        bool nonInteractive = StartupOptions.SmokeTest || !Environment.UserInteractive;
-                        if (nonInteractive) baseArgs += " --no-sandbox --disable-gpu";
-                        var opts = new CoreWebView2EnvironmentOptions(baseArgs);
-                        if (forceSoftwareGpu || attempt >= 2)
-                        {
-                            opts.AdditionalBrowserArguments = baseArgs + " --disable-gpu";
-                            forceSoftwareGpu = true;
-                        }
-                        var env = await CoreWebView2Environment.CreateAsync(null, userData, opts);
-                        await webView.EnsureCoreWebView2Async(env);
-                        ConfigureCore(webView.CoreWebView2);
-                        webView.Source = new Uri(HostOrigin + "/index.html");
+                        await AttachWebView2Async(userData, currentBrowserArgs);
                         return;
                     }
                     catch (WebView2RuntimeNotFoundException)
@@ -398,28 +696,11 @@ namespace LiteChat
                     {
                         lastError = ex;
                         LogStartupError(attempt, ex);
-                        if (attempt == 2)
-                        {
-                            InstanceGuard.KillOrphanedWebView2();
-                            InstanceGuard.ClearStaleLocks();
-                        }
                         if (attempt < maxAttempts)
-                            await Task.Delay(350 * attempt);
+                            await Task.Delay(300 * attempt);
                     }
                 }
 
-                if (allowProfileRepair)
-                {
-                    MoveProfileAside(userData);
-                    forceSoftwareGpu = true;
-                    var opts = new CoreWebView2EnvironmentOptions("--no-first-run --no-default-browser-check --disable-gpu");
-                    CreateWebView();
-                    var env = await CoreWebView2Environment.CreateAsync(null, userData, opts);
-                    await webView.EnsureCoreWebView2Async(env);
-                    ConfigureCore(webView.CoreWebView2);
-                    webView.Source = new Uri(HostOrigin + "/index.html");
-                    return;
-                }
                 throw lastError ?? new InvalidOperationException("Unknown WebView2 initialization error");
             }
             catch (WebView2RuntimeNotFoundException)
@@ -427,6 +708,7 @@ namespace LiteChat
                 if (StartupOptions.SmokeTest)
                 {
                     Program.WriteSmokeResult(false, "WebView2RuntimeNotFoundException");
+                    Environment.ExitCode = 2;
                     Close();
                     return;
                 }
@@ -446,7 +728,8 @@ namespace LiteChat
                 LogStartupError(0, ex);
                 if (StartupOptions.SmokeTest)
                 {
-                    Program.WriteSmokeResult(false, ex.ToString());
+                    Program.WriteSmokeResult(false, "[" + lastInitStage + "] " + ex);
+                    Environment.ExitCode = 2;
                     Close();
                     return;
                 }
@@ -457,14 +740,15 @@ namespace LiteChat
                     {
                         initInProgress = false;
                         forceSoftwareGpu = true;
-                        InstanceGuard.KillOrphanedWebView2();
+                        CreateWebView();
+                        InstanceGuard.StopOurWebView2Processes();
                         InstanceGuard.ClearStaleLocks();
                         await InitializeAsync();
                     }
                     else if (action == DialogResult.Yes)
                     {
                         initInProgress = false;
-                        InstanceGuard.KillOrphanedWebView2();
+                        forceSoftwareGpu = true;
                         await InitializeAsync(allowProfileRepair: true);
                     }
                     else if (action == DialogResult.Ignore)
@@ -524,6 +808,8 @@ namespace LiteChat
                     forceSoftwareGpu = true;
                     appReady = false;
                     await Task.Delay(500);
+                    CreateWebView();
+                    InstanceGuard.StopOurWebView2Processes();
                     recovering = false;
                     await InitializeAsync();
                 }
@@ -561,6 +847,9 @@ namespace LiteChat
                 {
                     Program.WriteSmokeResult(appReady, inner ?? "null");
                     Environment.ExitCode = appReady ? 0 : 4;
+                    int holdMs = 0;
+                    int.TryParse(Environment.GetEnvironmentVariable("LITECHAT_SMOKE_HOLD_MS"), out holdMs);
+                    if (holdMs > 0) await Task.Delay(Math.Min(holdMs, 60000));
                     Close();
                 }
             }
@@ -582,6 +871,30 @@ namespace LiteChat
             return backup;
         }
 
+        private static string ReadAppCompatLayers()
+        {
+            var found = new List<string>();
+            foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
+            {
+                try
+                {
+                    using (var baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                    using (var k = baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"))
+                    {
+                        if (k == null) continue;
+                        foreach (string val in k.GetValueNames())
+                        {
+                            if (val.IndexOf("litechat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                val.IndexOf("msedgewebview2", StringComparison.OrdinalIgnoreCase) >= 0)
+                                found.Add(hive + ": " + val + " = " + k.GetValue(val));
+                        }
+                    }
+                }
+                catch { }
+            }
+            return found.Count == 0 ? "нет" : string.Join("; ", found.ToArray());
+        }
+
         private string BuildDiagnostics(Exception ex)
         {
             string runtime;
@@ -590,11 +903,22 @@ namespace LiteChat
             var sb = new StringBuilder();
             sb.AppendLine("Ошибка: " + ex.Message);
             sb.AppendLine("HRESULT: 0x" + ex.HResult.ToString("X8"));
+            sb.AppendLine("Этап сбоя: " + lastInitStage);
             sb.AppendLine("WebView2 Runtime: " + runtime);
             sb.AppendLine("RDP / удалённый сеанс: " + (SystemInformation.TerminalServerSession ? "да" : "нет"));
             sb.AppendLine("ОС: " + Environment.OSVersion + " (" + (Environment.Is64BitOperatingSystem ? "x64" : "x86") + ")");
+            sb.AppendLine("DPI awareness: " + NativeMethods.GetDpiAwarenessMode());
+            using (var g = CreateGraphics())
+            {
+                sb.AppendLine("DPI окна: " + g.DpiX.ToString("0") + " (масштаб " + (g.DpiX / 96.0 * 100).ToString("0") + "%)");
+            }
             sb.AppendLine("Версия LiteChat: " + Assembly.GetExecutingAssembly().GetName().Version);
-            sb.AppendLine("Папка профиля: " + AppPaths.UserDataDir);
+            sb.AppendLine("Папка профиля: " + AppPaths.EffectiveUserDataDir);
+            sb.AppendLine("Кто держит папку: " + InstanceGuard.DescribeHolders());
+            sb.AppendLine("Аргументы браузера: " + currentBrowserArgs);
+            sb.AppendLine("WEBVIEW2_USER_DATA_FOLDER: " + (Environment.GetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER") ?? "—"));
+            sb.AppendLine("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: " + (Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") ?? "—"));
+            sb.AppendLine("AppCompat Layers (DPI-совместимость): " + ReadAppCompatLayers());
             sb.AppendLine();
             sb.AppendLine(ex.ToString());
             return sb.ToString();
@@ -607,7 +931,7 @@ namespace LiteChat
                 Directory.CreateDirectory(AppPaths.Root);
                 File.AppendAllText(
                     Path.Combine(AppPaths.Root, "startup-error.log"),
-                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] attempt={attempt} 0x{ex.HResult:X8} {ex}\r\n\r\n",
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] attempt={attempt} stage={lastInitStage} dpi={NativeMethods.GetDpiAwarenessMode()} holders={InstanceGuard.DescribeHolders()} 0x{ex.HResult:X8} {ex}\r\n\r\n",
                     Encoding.UTF8);
             }
             catch { }
@@ -869,9 +1193,11 @@ namespace LiteChat
     {
         public StartupErrorDialog(string diagnostics)
         {
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
             Text = "LiteChat — ошибка запуска";
-            Width = 600;
-            Height = 430;
+            Width = 640;
+            Height = 520;
             MinimumSize = new Size(520, 380);
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Color.FromArgb(23, 26, 36);

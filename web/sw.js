@@ -1,4 +1,4 @@
-const CACHE = 'litechat-shell-v1.1.2';
+const CACHE = 'litechat-shell-v1.1.3';
 const SHELL = [
   './',
   './index.html',
