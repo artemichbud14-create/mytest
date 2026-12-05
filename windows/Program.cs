@@ -552,10 +552,14 @@ namespace LiteChat
                     "var vis=function(el){return !!el && !el.classList.contains('hidden');};" +
                     "return JSON.stringify({ok:vis(ob)||vis(ap)||vis(cr),crypto:!!(window.crypto&&window.crypto.subtle)," +
                     "title:document.title});})()");
-                appReady = check != null && check.Contains("\"ok\":true");
+                // ExecuteScriptAsync returns the JS string JSON-encoded (escaped quotes); unwrap it first.
+                string inner = !string.IsNullOrEmpty(check) && check.StartsWith("\"")
+                    ? json.Deserialize<string>(check)
+                    : check;
+                appReady = inner != null && inner.Contains("\"ok\":true") && inner.Contains("\"crypto\":true");
                 if (StartupOptions.SmokeTest)
                 {
-                    Program.WriteSmokeResult(appReady, check ?? "null");
+                    Program.WriteSmokeResult(appReady, inner ?? "null");
                     Environment.ExitCode = appReady ? 0 : 4;
                     Close();
                 }
